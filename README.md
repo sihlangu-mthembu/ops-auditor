@@ -4,11 +4,17 @@ A motion-gated vision auditor for logistics yards. It watches a camera feed, dec
 
 The interesting part isn't the vision model. It's the gate in front of it.
 
+![Annotated frames from the demo clip](docs/contact_sheet.png)
+
+Each frame is what the auditor actually emits: a bounding box around the vehicle, the plate it read with its confidence, and a live clock showing how long the visit has been open, how much of that the truck was moving, and how much it was sitting still.
+
 ```
-camera / video ──► motion gate (OpenCV, local) ──► cloud VLM ──► SQLite ──► dashboard
+camera / video ──► motion gate (OpenCV, local) ──► cloud VLM ──► SQLite ──► dashboard + annotated video
                         │
                         └── static frames stop here, for free
 ```
+
+Note the middle two frames. The truck is parked, the gate reads `STATIC`, and yet the box and the dwell clock keep running. That is the point: presence and motion are different signals, and conflating them is how you either miss vehicles or burn your budget.
 
 ## Why the gate matters
 
@@ -72,10 +78,18 @@ streamlit run app.py
 | `--gate-threshold` | `2.5` | motion score that counts as movement |
 | `--max-calls` | `200` | hard ceiling on API calls |
 | `--dry-run` | off | run the gate, skip the API |
+| `--annotate` | off | write an MP4 with boxes, plate labels and dwell clocks |
+| `--frames-dir` | off | also export annotated PNGs of moving frames |
+| `--box-hold` | `3.0` | seconds to keep a box after its detection |
+| `--gap` | `60` | gap that still counts as one visit |
 
 ## Design notes
 
-**Structured output, not prose.** The model is constrained to a Pydantic schema (`vehicle_present`, `vehicle_type`, `plate_readable`, `plate_text`, `confidence`, `scene`). Unparseable output is rejected rather than stored, so the table stays queryable and a bad frame raises instead of silently inserting garbage.
+**Structured output, not prose.** The model is constrained to a Pydantic schema (`vehicle_present`, `vehicle_type`, `plate_readable`, `plate_text`, `confidence`, `scene`, `box_2d`). Unparseable output is rejected rather than stored, so the table stays queryable and a bad frame raises instead of silently inserting garbage.
+
+**The overlay is derived, never live.** The annotated video is re-rendered from SQLite, not drawn during capture. That means the visual and the audit trail can never disagree, and you can restyle the output without paying for inference again.
+
+**Boxes are held, not tracked.** A detection is a still frame with a box on it. Between detections the last box is carried forward while the visit stays open. So a truck parked for 24 seconds keeps a box the whole time on the strength of one API call — but if it drove off mid-visit, the box would lag reality until the next detection. A real tracker would interpolate; this deliberately does not pretend to.
 
 **A failed frame must not kill the run.** Exceptions are caught per frame and written to the `error` column with the timestamp, so a single bad decode doesn't lose an eight-hour shift.
 
@@ -88,22 +102,34 @@ streamlit run app.py
 - **Visits are not gate crossings.** `observed_visits` collapses detections of the same plate into episodes separated by a five-minute cooldown. That approximates a crossing but is not one: a truck that enters, leaves, and returns inside five minutes counts once; two trucks sharing a plate count together. A real deployment needs a line-crossing counter, which is a deliberate next step rather than something this build pretends to have.
 - **Unreadable plates are invisible to reconciliation.** If the model can't read it, it isn't counted, so a low observed count can mean "didn't visit" or "couldn't read the plate". The dashboard shows readable detections separately for this reason.
 - **Motion ≠ vehicle.** Trees, rain, shadows and people all trip the gate. The gate is a budget filter, not a classifier; the model is what decides whether there was a truck.
+- **Idle time is inferred, not observed.** There is no per-frame tracking. "Idle" is the part of a visit where the gate did not fire, so a truck that sat still with its engine idling reads as idle, and so does a truck hidden behind a parked one. It is a useful indicator, not a certified timesheet.
+- **Dwell starts at the first detection, not the first pixel.** If a truck is already parked when the clip starts, the clock starts when the model first sees it.
 - **One camera, one angle.** Occlusion and night footage are untested here.
 - **Free-tier dependent.** The default model suits a free tier. Sustained production use needs a paid key and a cost review.
 
 ## Layout
 
 ```
-auditor.py            ingest → gate → VLM → SQLite
-app.py                Streamlit dashboard (live audit + reconciliation)
-data/sample_invoice.csv   example billing data, 14 trips
+auditor.py            ingest → gate → VLM → SQLite, plus the annotated renderer
+episodes.py           turns point detections into visits with dwell/idle times
+app.py                Streamlit: Feed · Gate economics · Invoice reconciliation
+data/sample_invoice.csv   example billing data, 14 trips over 5 days
+data/demo_invoice.csv     two trips billed for one visit, so variance bites
+docs/contact_sheet.png    the stills shown at the top
 demo/make_clip.py     synthetic yard clip, so the pipeline runs without footage
-demo/check_deps.py    dependency smoke test
 demo/diag_gate.py     prints the raw motion scores a clip produces
+demo/rerender.py      re-draw the annotated video without paying for API calls
+demo/contact_sheet.py builds the contact sheet from the annotated video
+demo/check_deps.py    dependency smoke test
+demo/test_key.py      checks the API key and resolves a working model name
 ```
 
 `demo/diag_gate.py` is the tool to reach for first on a new camera: it tells you
 what threshold that particular scene actually needs, rather than guessing.
+
+`demo/rerender.py` matters more than it looks: the overlay is a pure function of
+the database, so you can iterate on the visuals as much as you like and never
+make another API call. The whole look of this project was tuned that way.
 
 ## Next steps
 

@@ -1,8 +1,9 @@
 """Streamlit dashboard for the motion-gated vision auditor.
 
-Two views:
-  * Live audit          -- did the gate earn its keep, and what did the VLM see?
-  * Invoice reconciliation -- observed sightings versus billed trips.
+Three views:
+  * Feed                 -- the annotated footage, plus a visit log with dwell/idle
+  * Gate economics       -- did the gate earn its keep?
+  * Invoice reconciliation -- observed visits versus billed trips
 
 Reads the same SQLite file auditor.py writes.
 """
@@ -16,8 +17,16 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from episodes import build_episodes
+
 DB = Path(os.getenv("AUDITOR_DB", "data/auditor.db"))
-INVOICE = Path(os.getenv("AUDITOR_INVOICE", "data/sample_invoice.csv"))
+VIDEO = Path(os.getenv("AUDITOR_VIDEO", "out/annotated.mp4"))
+SHEET = Path(os.getenv("AUDITOR_SHEET", "out/contact_sheet.png"))
+
+INVOICES = {
+    "Demo invoice (60s clip, 2 trips billed)": Path("data/demo_invoice.csv"),
+    "Sample invoice (5 days, 14 trips)": Path("data/sample_invoice.csv"),
+}
 
 # A truck seen twice inside this window is one visit, not two. Without it the
 # count tracks frames-with-a-truck, which is meaningless against a trip count.
@@ -37,6 +46,10 @@ def load_events(db_path: str, mtime: float) -> pd.DataFrame:
     finally:
         conn.close()
     return df
+
+
+def clock(seconds: float) -> str:
+    return f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
 
 
 def sighting_table(events: pd.DataFrame, cooldown_s: float = SIGHTING_COOLDOWN_S) -> pd.DataFrame:
@@ -71,9 +84,15 @@ def reconcile(observed: pd.DataFrame, invoice_path: Path) -> pd.DataFrame:
         billed_trips=("trip_id", "count"),
         billed_zar=("amount_zar", "sum"),
     )
-    seen = observed.groupby("plate").size().rename("observed_visits") if not observed.empty else pd.Series(dtype=int, name="observed_visits")
+    seen = (
+        observed.groupby("plate").size().rename("observed_visits")
+        if not observed.empty
+        else pd.Series(dtype=int, name="observed_visits")
+    )
 
-    table = billed.join(seen, how="outer").fillna({"billed_trips": 0, "billed_zar": 0, "observed_visits": 0})
+    table = billed.join(seen, how="outer").fillna(
+        {"billed_trips": 0, "billed_zar": 0, "observed_visits": 0}
+    )
     table["billed_trips"] = table["billed_trips"].astype(int)
     table["observed_visits"] = table["observed_visits"].astype(int)
     table["variance"] = table["observed_visits"] - table["billed_trips"]
@@ -91,8 +110,11 @@ def main() -> None:
     )
 
     if not DB.exists():
-        st.warning(f"No database at `{DB}`. Run the auditor first:\n\n"
-                   "```\npython auditor.py --source clip.mp4 --dry-run\n```")
+        st.warning(
+            f"No database at `{DB}`. Run the auditor first:\n\n"
+            "```\npython demo/make_clip.py out/demo_yard.mp4\n"
+            "python auditor.py --source out/demo_yard.mp4 --cadence 3 --annotate out/annotated.mp4\n```"
+        )
         return
 
     events = load_events(str(DB), DB.stat().st_mtime)
@@ -100,7 +122,60 @@ def main() -> None:
         st.info("The database is empty. Run the auditor to populate it.")
         return
 
-    live, recon = st.tabs(["Live audit", "Invoice reconciliation"])
+    feed, live, recon = st.tabs(["Feed", "Gate economics", "Invoice reconciliation"])
+
+    with feed:
+        left, right = st.columns([2, 3])
+        with left:
+            if VIDEO.exists():
+                st.video(str(VIDEO))
+                st.caption(
+                    "Boxes are refreshed only when the gate fires. Between detections "
+                    "the last box is held while the visit stays open, so a parked truck "
+                    "keeps its box without costing another API call."
+                )
+            else:
+                st.info("No annotated video yet. Run with `--annotate out/annotated.mp4`.")
+
+        with right:
+            st.subheader("Visit log")
+            episodes = build_episodes(events)
+            if episodes:
+                log = pd.DataFrame(episodes).rename(
+                    columns={
+                        "plate": "plate",
+                        "start_ts": "entered",
+                        "end_ts": "left",
+                        "dwell_s": "dwell",
+                        "idle_s": "idle",
+                        "moving_s": "moving",
+                        "detections": "detections",
+                        "confidence": "confidence",
+                    }
+                )
+                log["entered"] = log["entered"].map(clock)
+                log["left"] = log["left"].map(clock)
+                log["dwell"] = log["dwell"].map(clock)
+                log["idle"] = log["idle"].map(clock)
+                log["moving"] = log["moving"].map(clock)
+                st.dataframe(
+                    log[["plate", "entered", "dwell", "idle", "moving"]],
+                    width="stretch",
+                    hide_index=True,
+                )
+                total_idle = sum(e["idle_s"] for e in episodes)
+                st.metric(
+                    "Idle time on camera",
+                    f"{clock(total_idle)}",
+                    help="Time a vehicle was in shot but not moving",
+                )
+            else:
+                st.write("No visits recorded yet.")
+
+        if SHEET.exists():
+            st.divider()
+            st.subheader("Key frames")
+            st.image(str(SHEET), width="stretch")
 
     with live:
         sampled = len(events)
@@ -126,6 +201,10 @@ def main() -> None:
             st.subheader("Motion score over time")
             chart = events.set_index("video_ts")["motion_score"].rename("motion")
             st.line_chart(chart, height=260)
+            st.caption(
+                "Everything under the line is free. The spikes are the only moments "
+                "that justified a model call."
+            )
 
         with right:
             st.subheader("Detections")
@@ -143,7 +222,7 @@ def main() -> None:
         readable = events[events["vehicle_present"] == 1][
             ["video_ts", "vehicle_type", "plate_text", "confidence", "scene"]
         ]
-        st.dataframe(readable.tail(50), use_container_width=True, hide_index=True)
+        st.dataframe(readable.tail(50), width="stretch", hide_index=True)
 
         errors = events[events["error"].notna()]
         if not errors.empty:
@@ -153,18 +232,19 @@ def main() -> None:
     with recon:
         st.subheader("Billed trips vs. observed visits")
 
+        choice = st.selectbox("Invoice", list(INVOICES), index=0)
         observed = sighting_table(events)
-        table = reconcile(observed, INVOICE)
+        table = reconcile(observed, INVOICES[choice])
 
         if table.empty:
-            st.info(f"No invoice at `{INVOICE}`.")
+            st.info(f"No invoice at `{INVOICES[choice]}`.")
         else:
             c1, c2, c3 = st.columns(3)
             c1.metric("Trucks billed", len(table))
             c2.metric("Trips billed", int(table["billed_trips"].sum()))
             c3.metric("Billed value", f"R{table['billed_zar'].sum():,.0f}")
 
-            st.dataframe(table, use_container_width=True)
+            st.dataframe(table, width="stretch")
 
             flagged = table[table["variance"] != 0]
             if flagged.empty:
@@ -178,8 +258,9 @@ def main() -> None:
             st.caption(
                 "Observed visits are deduplicated detection episodes: two readings of the "
                 f"same plate within {int(SIGHTING_COOLDOWN_S)}s count as one visit. This is a "
-                "proxy for gate crossings, not a substitute for a line-crossing counter. "
-                "Treat variance as a question to investigate, not a verdict."
+                "proxy for gate crossings, not a line-crossing counter. Treat variance as a "
+                "question to investigate, not a verdict. Comparing a 60-second clip against a "
+                "multi-day invoice will show variance by construction."
             )
 
 

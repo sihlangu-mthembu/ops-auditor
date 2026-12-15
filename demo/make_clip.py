@@ -53,8 +53,12 @@ def draw_truck(frame: np.ndarray, x: int, y: int) -> None:
     )
     for wx in (x + 40, x + TRUCK_W - 45):
         cv2.circle(frame, (wx, y + TRUCK_H), 16, (18, 18, 18), -1)
-    # a plate-sized light patch, so a VLM has something to read
-    cv2.rectangle(frame, (x + 70, y + 55), (x + 130, y + 78), (235, 235, 235), -1)
+    # a legible plate, so a VLM has something real to read
+    cv2.rectangle(frame, (x + 62, y + 52), (x + 178, y + 82), (238, 238, 238), -1)
+    cv2.putText(
+        frame, "CA 421 887", (x + 68, y + 76), cv2.FONT_HERSHEY_SIMPLEX,
+        0.5, (25, 25, 25), 1, cv2.LINE_AA,
+    )
 
 
 def build(path: Path, seconds: int = 60) -> None:
