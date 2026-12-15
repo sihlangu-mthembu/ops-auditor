@@ -16,13 +16,22 @@ A naive "send every frame to a VLM" pipeline is how these projects die. At 2 fps
 
 Real yard footage is mostly nothing happening. Trucks arrive, sit, and leave. The gate measures frame-to-frame change on a 320 px greyscale copy — one resize, one blur, one absolute difference — and refuses to spend money when the answer is "still nothing".
 
-On the sample runs the gate discards the large majority of sampled frames before any API call happens. That ratio is the headline number in the dashboard, because it is the number that decides whether the tool is affordable.
+On the bundled demo clip the gate discards **88% of sampled frames** — 14 of 120 — before any API call happens. And that clip is unusually busy: a truck is in shot for half of it. A real overnight yard is quieter still. That ratio is the headline number in the dashboard, because it is the number that decides whether the tool is affordable.
+
+Reproduce it:
+
+```bash
+python demo/make_clip.py out/demo_yard.mp4
+python auditor.py --source out/demo_yard.mp4 --dry-run --cadence 15
+# run ...: sampled=120 motion_gated=14 vlm_calls=0
+# gate skipped 88% of sampled frames
+```
 
 ## What it produces
 
 Every decision is written to SQLite, including the ones that were *not* sent to the model. So the audit trail answers the question a finance manager actually asks: *"why didn't it catch this?"* — because the frame was static, or because the model looked and found nothing. Those are different answers and the database keeps them apart.
 
-The second view reconciles observed truck visits against a billing CSV:
+The second view reconciles observed truck visits against a billing CSV (illustrative output):
 
 | plate | billed_trips | observed_visits | variance | verdict |
 |---|---|---|---|---|
@@ -88,7 +97,13 @@ streamlit run app.py
 auditor.py            ingest → gate → VLM → SQLite
 app.py                Streamlit dashboard (live audit + reconciliation)
 data/sample_invoice.csv   example billing data, 14 trips
+demo/make_clip.py     synthetic yard clip, so the pipeline runs without footage
+demo/check_deps.py    dependency smoke test
+demo/diag_gate.py     prints the raw motion scores a clip produces
 ```
+
+`demo/diag_gate.py` is the tool to reach for first on a new camera: it tells you
+what threshold that particular scene actually needs, rather than guessing.
 
 ## Next steps
 
