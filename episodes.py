@@ -32,8 +32,10 @@ def build_episodes(events: pd.DataFrame, gap_s: float = DEFAULT_GAP_S) -> list[d
     cur: dict[str, Any] | None = None
 
     for row in ev.itertuples():
-        plate = str(getattr(row, "plate_text", "") or "").strip().upper()
-        present = bool(getattr(row, "vehicle_present", 0) == 1 and plate)
+        plate = str(getattr(row, "plate_text", "") or "").strip().upper() or "UNREAD"
+        # Presence is what forms a visit. A truck whose plate cannot be read is
+        # still a truck occupying the bay, and its dwell time still matters.
+        present = bool(getattr(row, "vehicle_present", 0) == 1)
 
         if present:
             if cur and plate == cur["plate"] and row.video_ts - cur["last_seen"] <= gap_s:

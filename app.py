@@ -24,7 +24,7 @@ VIDEO = Path(os.getenv("AUDITOR_VIDEO", "out/annotated.mp4"))
 SHEET = Path(os.getenv("AUDITOR_SHEET", "out/contact_sheet.png"))
 
 INVOICES = {
-    "Demo invoice (60s clip, 2 trips billed)": Path("data/demo_invoice.csv"),
+    "Demo invoice (one visit, two trips billed)": Path("data/demo_invoice.csv"),
     "Sample invoice (5 days, 14 trips)": Path("data/sample_invoice.csv"),
 }
 
@@ -53,18 +53,23 @@ def clock(seconds: float) -> str:
 
 
 def sighting_table(events: pd.DataFrame, cooldown_s: float = SIGHTING_COOLDOWN_S) -> pd.DataFrame:
-    """Collapse detections into distinct visits per plate."""
+    """Collapse detections into distinct visits per plate.
+
+    A visit whose plate could not be read is kept and labelled UNREAD. Dropping
+    it would quietly turn "we could not identify this truck" into "no truck
+    came", which is the one conclusion the camera does not support.
+    """
     cols = ["plate", "video_ts", "confidence"]
     if events.empty:
         return pd.DataFrame(columns=cols)
 
-    hits = events[
-        (events["vehicle_present"] == 1) & (events["plate_text"].fillna("").str.strip() != "")
-    ].sort_values("video_ts")
+    hits = events[events["vehicle_present"] == 1].sort_values("video_ts")
 
     rows, last_seen = [], {}
     for row in hits.itertuples():
-        plate = str(row.plate_text).strip().upper()
+        raw = row.plate_text
+        plate = str(raw).strip().upper() if pd.notna(raw) else ""
+        plate = plate or "UNREAD"
         previous = last_seen.get(plate)
         if previous is None or row.video_ts - previous >= cooldown_s:
             rows.append({"plate": plate, "video_ts": row.video_ts, "confidence": row.confidence})
@@ -84,9 +89,12 @@ def reconcile(observed: pd.DataFrame, invoice_path: Path) -> pd.DataFrame:
         billed_trips=("trip_id", "count"),
         billed_zar=("amount_zar", "sum"),
     )
+    # An UNREAD visit cannot be matched to a line item, so it cannot be counted
+    # against any particular truck. It still changes what a shortfall means.
+    known = observed[observed["plate"] != "UNREAD"] if not observed.empty else observed
     seen = (
-        observed.groupby("plate").size().rename("observed_visits")
-        if not observed.empty
+        known.groupby("plate").size().rename("observed_visits")
+        if not known.empty
         else pd.Series(dtype=int, name="observed_visits")
     )
 
@@ -96,8 +104,11 @@ def reconcile(observed: pd.DataFrame, invoice_path: Path) -> pd.DataFrame:
     table["billed_trips"] = table["billed_trips"].astype(int)
     table["observed_visits"] = table["observed_visits"].astype(int)
     table["variance"] = table["observed_visits"] - table["billed_trips"]
+    unread = int((observed["plate"] == "UNREAD").sum()) if not observed.empty else 0
     table["verdict"] = table["variance"].map(
-        lambda v: "matches" if v == 0 else ("billed short" if v > 0 else "billed over")
+        lambda v: "matches"
+        if v == 0
+        else ("billed short" if v > 0 else ("unconfirmed" if unread else "billed over"))
     )
     return table.sort_values("variance", ascending=False)
 
@@ -236,19 +247,35 @@ def main() -> None:
         observed = sighting_table(events)
         table = reconcile(observed, INVOICES[choice])
 
+        unread = int((observed["plate"] == "UNREAD").sum()) if not observed.empty else 0
+        if unread:
+            st.info(
+                f"{unread} visit(s) could not be identified because the plate was "
+                "unreadable. They still count towards dwell and idle time, and they are "
+                "why a shortfall below is marked *unconfirmed* rather than *over-billed*: "
+                "the camera saw a truck, it just could not read its number."
+            )
+
         if table.empty:
             st.info(f"No invoice at `{INVOICES[choice]}`.")
         else:
-            c1, c2, c3 = st.columns(3)
+            c1, c2, c3, c4 = st.columns(4)
             c1.metric("Trucks billed", len(table))
             c2.metric("Trips billed", int(table["billed_trips"].sum()))
             c3.metric("Billed value", f"R{table['billed_zar'].sum():,.0f}")
+            c4.metric("Unidentified visits", unread, help="Trucks seen but not matched to a plate")
 
             st.dataframe(table, width="stretch")
 
             flagged = table[table["variance"] != 0]
             if flagged.empty:
                 st.success("Every truck's billed trip count matches what the camera saw.")
+            elif unread and (flagged["variance"] < 0).all():
+                st.warning(
+                    "The invoice claims more trips than the camera could identify. "
+                    "Unreadable plates are the likely cause here, so this is a prompt to "
+                    "check the footage — not proof of over-billing."
+                )
             else:
                 st.warning(
                     f"{len(flagged)} truck(s) disagree with the invoice. "
@@ -259,8 +286,8 @@ def main() -> None:
                 "Observed visits are deduplicated detection episodes: two readings of the "
                 f"same plate within {int(SIGHTING_COOLDOWN_S)}s count as one visit. This is a "
                 "proxy for gate crossings, not a line-crossing counter. Treat variance as a "
-                "question to investigate, not a verdict. Comparing a 60-second clip against a "
-                "multi-day invoice will show variance by construction."
+                "question to investigate, not a verdict. Comparing a nine-second clip against a "
+                "billing period will show variance by construction."
             )
 
 

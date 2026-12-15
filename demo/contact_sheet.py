@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-TIMES = [14.0, 26.0, 41.0, 44.0]
+TIMES = [0.5, 3.5, 7.5, 9.5]
 
 
 def grab(video: str, t: float) -> np.ndarray | None:
@@ -22,6 +22,7 @@ def main() -> None:
     ap.add_argument("--video", default="out/annotated.mp4")
     ap.add_argument("--out", default="out/contact_sheet.png")
     ap.add_argument("--stills", default="out/stills")
+    ap.add_argument("--max-width", type=int, default=0, help="downscale the sheet to this width")
     a = ap.parse_args()
 
     Path(a.stills).mkdir(parents=True, exist_ok=True)
@@ -45,6 +46,14 @@ def main() -> None:
         y = 8 + r * (h + 8)
         x = 8 + c * (w + 8)
         sheet[y:y + h, x:x + w] = f
+
+    if a.max_width and sheet.shape[1] > a.max_width:
+        scale = a.max_width / sheet.shape[1]
+        sheet = cv2.resize(
+            sheet,
+            (a.max_width, int(sheet.shape[0] * scale)),
+            interpolation=cv2.INTER_AREA,
+        )
 
     cv2.imwrite(a.out, sheet)
     print(f"contact sheet: {a.out}  ({sheet.shape[1]}x{sheet.shape[0]})")

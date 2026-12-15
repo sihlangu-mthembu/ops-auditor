@@ -290,10 +290,10 @@ def render_annotation(
             shown = None
             if last_det is not None:
                 age = video_ts - last_det["video_ts"]
-                # A box is drawn while the visit is open, and briefly after a
-                # detection otherwise. Detections are refreshed only when the
-                # gate fires, so between them the last box is held.
-                if age <= box_hold or (ep and ep["plate"] == last_det["plate_text"]):
+                # Hold the last box while the shot is static and a visit is open.
+                # Once the gate reports movement the box is stale within a second,
+                # so it is only shown briefly rather than dragged across the frame.
+                if age <= box_hold or (ep is not None and not moving_now):
                     shown = last_det
 
             # HUD first, so the detection overlay always sits on top of it.
@@ -376,6 +376,7 @@ def run(args: argparse.Namespace) -> int:
 
     sampled = gated = calls = 0
     last_call_ts = -1e9
+    first_sample = True
     started = time.time()
 
     try:
@@ -384,7 +385,13 @@ def run(args: argparse.Namespace) -> int:
             moved, score = gate.tripped(frame)
             wall = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-            if not moved:
+            # One look at startup, regardless of motion. Without it a truck that
+            # is already parked when the camera comes up is invisible until it
+            # moves, and its visit is reported as starting far too late.
+            is_probe = first_sample and args.probe_start and not args.dry_run
+            first_sample = False
+
+            if not moved and not is_probe:
                 insert(
                     conn,
                     run_id=run_id,
@@ -514,9 +521,15 @@ def main() -> int:
     p.add_argument("--max-calls", type=int, default=200, help="hard stop on paid calls for this run")
     p.add_argument("--limit", type=int, default=0, help="stop after N sampled frames (0 = no limit)")
     p.add_argument("--dry-run", action="store_true", help="exercise the gate without calling the API")
+    p.add_argument(
+        "--probe-start",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="always analyse the first frame, so a vehicle already parked at startup is not invisible",
+    )
     p.add_argument("--annotate", default="", help="write an annotated MP4 with boxes and dwell clocks")
     p.add_argument("--frames-dir", default="", help="also export annotated PNGs of moving frames")
-    p.add_argument("--box-hold", type=float, default=3.0, help="hold a box this long after its detection")
+    p.add_argument("--box-hold", type=float, default=2.0, help="hold a box this long after its detection")
     p.add_argument("--gap", type=float, default=60.0, help="gap in seconds that still counts as one visit")
     return run(p.parse_args())
 
