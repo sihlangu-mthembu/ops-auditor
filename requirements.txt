@@ -1,0 +1,7 @@
+google-genai>=1.0.0
+opencv-python-headless>=4.9.0
+numpy>=1.26.0
+pydantic>=2.6.0
+streamlit>=1.36.0
+pandas>=2.2.0
+python-dotenv>=1.0.0

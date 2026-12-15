@@ -1,0 +1,17 @@
+# secrets
+.env
+
+# local data
+data/*.db
+data/*.db-journal
+data/*.sqlite
+*.mp4
+*.mkv
+*.avi
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/

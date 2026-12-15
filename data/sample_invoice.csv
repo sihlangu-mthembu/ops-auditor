@@ -1,0 +1,15 @@
+trip_id,date,plate,origin,destination,amount_zar
+T-1001,2026-12-01,CA 421 887,Depot A,Client North,1850
+T-1002,2026-12-01,CA 421 887,Depot A,Client North,1850
+T-1003,2026-12-02,CA 421 887,Depot A,Client East,1850
+T-1004,2026-12-03,CA 421 887,Depot A,Client North,1850
+T-1005,2026-12-04,CA 421 887,Depot A,Client South,1850
+T-1006,2026-12-01,CA 502 114,Depot B,Client East,1850
+T-1007,2026-12-02,CA 502 114,Depot B,Client East,1850
+T-1008,2026-12-03,CA 502 114,Depot B,Client North,1850
+T-1009,2026-12-05,CA 502 114,Depot B,Client East,1850
+T-1010,2026-12-02,CJ 77 309,Depot A,Client South,1850
+T-1011,2026-12-04,CJ 77 309,Depot A,Client South,1850
+T-1012,2026-12-05,CJ 77 309,Depot A,Client North,1850
+T-1013,2026-12-03,ND 908 442,Depot C,Client East,1850
+T-1014,2026-12-05,ND 908 442,Depot C,Client East,1850
