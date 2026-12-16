@@ -1,18 +1,19 @@
 """Streamlit dashboard for the motion-gated vision auditor.
 
-Three focused views:
-  * Feed & Visits  -- annotated footage, activity timeline, visit dwell/idle log, and annotated keyframes
-  * Gate Economics -- pipeline funnel, motion score vs threshold chart, and VLM cost savings
-  * Live Monitor   -- real-time live stream monitor and recorded H.264 audit capture
+Three views:
+  * Feed & visits   -- annotated footage, visit dwell/idle log, activity strip, gate events
+  * Gate economics  -- funnel, motion score vs threshold, projected monthly call savings
+  * Live monitor    -- real-time stream monitor and recorded H.264 audit capture
 
-Reads the same SQLite (`events` + `runs`) and `last_run.json` files auditor.py writes.
-The run record is what lets the dashboard say LIVE CAPTURE or REPLAY instead of guessing:
-a live source is captured once and then replayed from the frames it actually saw, so every
-"live" figure here is a recording with a timestamp on it.
+Reads the SQLite (`events` + `runs`) and `last_run.json` files auditor.py writes.
+The run record is what lets the dashboard say LIVE CAPTURE or REPLAY instead of
+guessing: a live source is captured once and replayed from the frames it actually
+saw, so every "live" figure here is a recording with a timestamp on it.
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import sqlite3
@@ -29,260 +30,319 @@ from episodes import build_episodes
 
 DB = Path(os.getenv("AUDITOR_DB", "data/auditor.db"))
 VIDEO = Path(os.getenv("AUDITOR_VIDEO", "out/annotated.mp4"))
-SHEET = Path(os.getenv("AUDITOR_SHEET", "out/contact_sheet.png"))
 LAST_RUN = Path(os.getenv("AUDITOR_LAST_RUN", "data/last_run.json"))
 REPO = Path(__file__).resolve().parent
+REPO_URL = "https://github.com/sihlangu-mthembu/ops-auditor"
+
+# Palette (mirrors .streamlit/config.toml and the video overlays in auditor.py)
+AMBER = "#f59e0b"
+AMBER_LIGHT = "#fbbf24"
+ORANGE = "#f97316"
+GREEN = "#22c55e"
+RED = "#ef4444"
+SLATE = "#94a3b8"
+INK = "#090d16"
+
+# Known public cameras: (kind, place, why it matters). Used for labels only;
+# provenance always comes from the run record, never from this table.
+SITES = {
+    "DnUFAShZKus": (
+        "Freight Border",
+        "Peace Bridge · Buffalo NY / Fort Erie ON",
+        "Truck crossings and customs-queue dwell on an international freight corridor.",
+    ),
+    "FHJH2yMe6Hw": (
+        "Rail Yard",
+        "Amsterdam · Netherlands",
+        "Track occupancy and train dwell: stationary platform time versus movement.",
+    ),
+    "M09NaBVPjAI": (
+        "Container Port",
+        "Amazonehaven · Port of Rotterdam",
+        "Quay activity and berth idle time at Europe's largest container port.",
+    ),
+    "ec6xgmuW1dw": (
+        "Container Port",
+        "Port of Southampton · UK",
+        "Deep-water container berth: ship turnaround and quay crane activity.",
+    ),
+    "QO-hO_kwwmY": (
+        "RoRo Ferry Terminal",
+        "Red Funnel · Southampton UK",
+        "Vehicle ferry berth: turnaround time and loading-lane dwell.",
+    ),
+    "laKzBnfVIsQ": (
+        "Freight Rail Yard",
+        "Bailey Yard · North Platte NE",
+        "Union Pacific classification yard: locomotive and consist dwell.",
+    ),
+}
 
 SOURCES = {
-    "Port of Rotterdam — Amazonehaven Container Terminal (Live)": {
-        "url": "https://www.youtube.com/watch?v=M09NaBVPjAI",
-        "zone": "data/zone_yard_live.json",
-        "threshold": 1.2,
-        "use_case": "Container quay & straddle-carrier dwell — berth idle time costs $10k+/hr.",
-    },
-    "Amsterdam Rail Yard — Freight & Passenger (Live)": {
-        "url": "https://www.youtube.com/watch?v=FHJH2yMe6Hw",
-        "zone": "data/zone_yard_live.json",
-        "threshold": 1.5,
-        "use_case": "Track occupancy & train dwell — separates stationary platform idle from movement.",
-    },
-    "Peace Bridge — US/Canada Freight Border Crossing (Live)": {
+    "Freight Border — Peace Bridge, US/Canada": {
         "url": "https://www.youtube.com/watch?v=DnUFAShZKus",
         "zone": "data/zone_border_bridge.json",
         "threshold": 2.0,
-        "use_case": "International freight border — tracks truck crossings and customs queue buildup.",
     },
-    "Port of Southampton — Container Port Box Cam (Live)": {
-        "url": "https://www.youtube.com/watch?v=ec6xgmuW1dw",
+    "Rail Yard — Amsterdam": {
+        "url": "https://www.youtube.com/watch?v=FHJH2yMe6Hw",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
-        "use_case": "Deep-water container berth — tracks ship turnaround and quay crane activity.",
     },
-    "Southampton RoRo Ferry Terminal — Red Funnel (Live)": {
+    "Container Port — Rotterdam Amazonehaven": {
+        "url": "https://www.youtube.com/watch?v=M09NaBVPjAI",
+        "zone": "data/zone_port_quay.json",
+        "threshold": 1.2,
+    },
+    "Container Port — Southampton": {
+        "url": "https://www.youtube.com/watch?v=ec6xgmuW1dw",
+        "zone": "data/zone_port_quay.json",
+        "threshold": 1.5,
+    },
+    "RoRo Ferry Terminal — Southampton Red Funnel": {
         "url": "https://www.youtube.com/watch?v=QO-hO_kwwmY",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
-        "use_case": "RoRo vehicle ferry terminal — monitors berth turnaround and loading-lane dwell.",
     },
-    "Bailey Freight Rail Yard — North Platte, NE (Live)": {
+    "Freight Rail Yard — Bailey Yard, Nebraska": {
         "url": "https://www.youtube.com/watch?v=laKzBnfVIsQ",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
-        "use_case": "Union Pacific freight classification yard — monitors locomotive & freight consist dwell.",
     },
-    "Caltrans HLS — Hwy 51 Freight Corridor (Sacramento)": {
+    "Highway Corridor — Caltrans Hwy 51 (HLS)": {
         "url": "https://wzmedia.dot.ca.gov/D3/51_Exposition_Blvd_OC_SAC51_SB.stream/playlist.m3u8",
         "zone": "data/zone_highway.json",
         "threshold": 8.0,
-        "use_case": "Highway corridor throughput — demonstrates high-motion gate filtering on HLS.",
     },
-    "Local webcam — device index 0": {
+    "Local webcam — device 0": {
         "url": "0",
         "zone": "data/zone_yard.json",
         "threshold": 2.5,
-        "use_case": "Local camera — test motion gating and dwell tracking on your own dock or desk.",
     },
-}
-
-INVOICES = {
-    "Demo invoice — 1 truck, 2 trips billed (R3,700)": Path("data/demo_invoice.csv"),
-    "Sample invoice — 4 trucks, 14 trips billed (R25,900)": Path("data/sample_invoice.csv"),
 }
 
 SIGHTING_COOLDOWN_S = 300.0
 
 
-st.set_page_config(page_title="Ops Auditor", page_icon="🚚", layout="wide")
+st.set_page_config(page_title="Ops Auditor", page_icon="◆", layout="wide")
+
+
+# --------------------------------------------------------------------------- #
+# styling
+# --------------------------------------------------------------------------- #
 
 
 def inject_styles() -> None:
     st.markdown(
         """
         <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+
+        html, body, [class*="css"], .stApp, .stMarkdown, button, input, textarea, select {
+            font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+        }
+        code, .mono { font-family: 'JetBrains Mono', ui-monospace, Consolas, monospace !important; }
+
+        /* hide default Streamlit chrome for a product feel */
+        #MainMenu, footer, .stDeployButton, [data-testid="stToolbar"],
+        [data-testid="stDecoration"], [data-testid="stStatusWidget"] { display: none !important; }
+        header[data-testid="stHeader"] { background: transparent; height: 0; }
+
         .stApp {
-            background: radial-gradient(circle at top right, #131c31 0%, #090d16 55%, #060911 100%);
-            color: #f1f5f9;
+            background:
+                radial-gradient(1200px 500px at 85% -10%, rgba(245,158,11,0.08), transparent 60%),
+                radial-gradient(900px 400px at -10% 10%, rgba(30,58,138,0.18), transparent 60%),
+                #090d16;
         }
+        .block-container { padding-top: 1.6rem; padding-bottom: 3rem; max-width: 1320px; }
         section[data-testid="stSidebar"] {
-            background: #0c1220;
-            border-right: 1px solid rgba(245, 158, 11, 0.18);
+            background: #0b111d;
+            border-right: 1px solid rgba(148,163,184,0.10);
         }
-        .block-container {
-            padding-top: 1.25rem;
-            padding-bottom: 2.5rem;
+        section[data-testid="stSidebar"] .block-container { padding-top: 1.5rem; }
+
+        /* brand bar */
+        .brand { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin-bottom: 1.1rem; }
+        .brand-left { display:flex; align-items:center; gap:0.85rem; }
+        .logo {
+            width: 42px; height: 42px; border-radius: 11px;
+            background: linear-gradient(135deg, #fbbf24 0%, #f97316 100%);
+            display:flex; align-items:center; justify-content:center;
+            color: #090d16; font-weight: 800; font-size: 0.95rem; letter-spacing: -0.02em;
+            box-shadow: 0 6px 20px rgba(245,158,11,0.28);
         }
-        .hero-header {
-            padding: 1.45rem 1.65rem;
-            border-radius: 14px;
-            background: linear-gradient(135deg, #0d1526 0%, #15213a 60%, #1c1917 100%);
-            border: 1px solid rgba(245, 158, 11, 0.35);
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-            margin-bottom: 1rem;
-            color: #f8fafc;
+        .brand-name { font-size: 1.35rem; font-weight: 800; color: #f8fafc; letter-spacing: -0.02em; line-height: 1.1; }
+        .brand-tag { font-size: 0.82rem; color: #94a3b8; margin-top: 2px; }
+        .brand-chip {
+            font-size: 0.74rem; font-weight: 600; color: #cbd5e1;
+            padding: 0.32rem 0.7rem; border-radius: 999px;
+            border: 1px solid rgba(148,163,184,0.18); background: rgba(15,23,42,0.6);
         }
-        .hero-eyebrow {
-            font-size: 0.74rem;
-            font-weight: 700;
-            text-transform: uppercase;
-            letter-spacing: 0.12em;
-            color: #fbbf24;
-            margin-bottom: 0.35rem;
+        .dot { display:inline-block; width:7px; height:7px; border-radius:50%; background:#f97316;
+               margin-right:6px; box-shadow:0 0 0 3px rgba(249,115,22,0.18); vertical-align: 1px; }
+
+        /* stat tiles */
+        .tiles { display:grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 0.7rem; margin: 0.2rem 0 0.4rem 0; }
+        .tile {
+            background: linear-gradient(180deg, rgba(17,24,39,0.85), rgba(11,17,29,0.85));
+            border: 1px solid rgba(148,163,184,0.12);
+            border-radius: 12px; padding: 0.85rem 1rem;
         }
-        .hero-title {
-            font-size: 1.8rem;
-            font-weight: 800;
-            letter-spacing: -0.02em;
-            margin: 0 0 0.35rem 0;
-            color: #ffffff;
+        .tile-label { font-size: 0.7rem; font-weight: 600; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.08em; }
+        .tile-value { font-size: 1.6rem; font-weight: 800; color: #f8fafc; letter-spacing: -0.02em; margin-top: 0.2rem; line-height: 1.15; }
+        .tile-value.accent { color: #fbbf24; }
+        .tile-sub { font-size: 0.76rem; color: #64748b; margin-top: 0.15rem; }
+
+        /* section labels */
+        .eyebrow {
+            font-size: 0.7rem; font-weight: 700; color: #f59e0b;
+            text-transform: uppercase; letter-spacing: 0.12em; margin: 1.3rem 0 0.55rem 0;
         }
-        .hero-sub {
-            font-size: 0.94rem;
-            color: #cbd5e1;
-            margin: 0 0 0.85rem 0;
-            max-width: 900px;
-            line-height: 1.48;
+        .eyebrow.first { margin-top: 0.2rem; }
+
+        /* feed switcher: radio rendered as selectable cards */
+        .st-key-feedswitch div[role="radiogroup"] { gap: 0.6rem; flex-wrap: wrap; }
+        .st-key-feedswitch div[role="radiogroup"] > label {
+            background: rgba(15,23,42,0.75);
+            border: 1px solid rgba(148,163,184,0.16);
+            border-radius: 10px; padding: 0.6rem 1rem; margin: 0;
+            transition: border-color .15s ease, background .15s ease;
         }
-        .stack-pills {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 0.42rem;
+        .st-key-feedswitch div[role="radiogroup"] > label:hover { border-color: rgba(245,158,11,0.45); }
+        .st-key-feedswitch div[role="radiogroup"] > label > div:first-child { display: none; }
+        .st-key-feedswitch div[role="radiogroup"] > label:has(input:checked) {
+            background: rgba(245,158,11,0.10);
+            border-color: #f59e0b;
+            box-shadow: 0 0 0 1px rgba(245,158,11,0.35) inset;
         }
-        .stack-pill {
-            padding: 0.2rem 0.62rem;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            background: rgba(245, 158, 11, 0.12);
-            color: #fcd34d;
-            border: 1px solid rgba(245, 158, 11, 0.32);
+        .st-key-feedswitch div[role="radiogroup"] > label p { font-size: 0.86rem; font-weight: 600; color: #e2e8f0; }
+
+        /* run header */
+        .run-card {
+            display:flex; flex-wrap:wrap; justify-content:space-between; gap: 1rem 2rem;
+            padding: 1.05rem 1.25rem; border-radius: 14px; margin: 0.9rem 0 0.3rem 0;
+            background: linear-gradient(135deg, rgba(17,24,39,0.92), rgba(15,23,42,0.75));
+            border: 1px solid rgba(148,163,184,0.14);
         }
-        .provenance-card {
-            padding: 0.9rem 1.2rem;
-            border-radius: 12px;
-            border: 1px solid rgba(245, 158, 11, 0.25);
-            background: rgba(17, 24, 39, 0.82);
-            margin-bottom: 0.5rem;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 0.6rem;
+        .run-title { font-size: 1.2rem; font-weight: 700; color: #f8fafc; margin: 0.35rem 0 0.15rem 0; letter-spacing: -0.01em; }
+        .run-place { font-size: 0.85rem; color: #94a3b8; }
+        .run-why { font-size: 0.85rem; color: #cbd5e1; margin-top: 0.35rem; max-width: 560px; }
+        .run-meta { display:grid; grid-template-columns: repeat(4, auto); gap: 0.35rem 1.6rem; align-content:center; }
+        .run-meta .k { font-size: 0.68rem; color: #64748b; text-transform: uppercase; letter-spacing: 0.08em; font-weight: 600; }
+        .run-meta .v { font-size: 0.92rem; color: #e2e8f0; font-weight: 600; }
+        .run-meta a { color: #fbbf24; text-decoration: none; }
+        .badge { display:inline-block; padding: 0.18rem 0.6rem; border-radius: 999px; font-size: 0.68rem;
+                 font-weight: 800; letter-spacing: 0.08em; }
+        .badge-live { background: rgba(249,115,22,0.14); color: #fb923c; border: 1px solid rgba(249,115,22,0.5); }
+        .badge-replay { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.35); }
+        .prov-note { font-size: 0.76rem; color: #64748b; margin: 0.25rem 0 0.4rem 0.2rem; }
+
+        /* chips under video */
+        .chips { display:flex; flex-wrap:wrap; gap: 0.45rem; margin: 0.55rem 0 0.2rem 0; }
+        .chip { font-size: 0.75rem; font-weight: 600; color: #cbd5e1; padding: 0.22rem 0.6rem;
+                border-radius: 7px; background: rgba(15,23,42,0.85); border: 1px solid rgba(148,163,184,0.14); }
+        .chip b { color: #fbbf24; font-weight: 700; }
+
+        /* dwell split bar */
+        .split { height: 10px; border-radius: 999px; overflow: hidden; display:flex; background: #1e293b; margin: 0.5rem 0 0.35rem 0; }
+        .split .mv { background: #22c55e; }
+        .split .id { background: linear-gradient(90deg, #f59e0b, #f97316); }
+        .split-legend { display:flex; gap: 1rem; font-size: 0.75rem; color: #94a3b8; margin-bottom: 0.6rem; }
+        .sw { display:inline-block; width:9px; height:9px; border-radius:2px; margin-right:5px; vertical-align: 0; }
+
+        /* empty + info cards */
+        .note {
+            padding: 0.95rem 1.1rem; border-radius: 12px; font-size: 0.86rem; line-height: 1.5; color: #cbd5e1;
+            background: rgba(15,23,42,0.75); border: 1px solid rgba(148,163,184,0.14); border-left: 3px solid #f59e0b;
         }
-        .provenance-meta {
-            font-size: 0.8rem;
-            color: #cbd5e1;
-            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        .note strong { color: #f8fafc; }
+        .note .quote { color: #fbbf24; font-style: italic; }
+
+        /* gate event cards */
+        .ev { margin-top: 0.45rem; font-size: 0.8rem; color: #cbd5e1; line-height: 1.4; }
+        .ev-head { display:flex; align-items:center; gap: 0.45rem; margin-bottom: 0.2rem; }
+        .ev-t { font-family: 'JetBrains Mono', monospace; color: #94a3b8; font-size: 0.75rem; }
+        .tag { font-size: 0.66rem; font-weight: 800; letter-spacing: 0.06em; padding: 0.12rem 0.45rem; border-radius: 5px; white-space: nowrap; }
+        .tag-hit { background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }
+        .tag-none { background: rgba(148,163,184,0.12); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.3); }
+        .tag-err { background: rgba(239,68,68,0.12); color: #f87171; border: 1px solid rgba(239,68,68,0.4); }
+        .tag-skip { background: rgba(245,158,11,0.10); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+
+        /* funnel */
+        .funnel-row { display:grid; grid-template-columns: 150px 1fr 60px; align-items:center; gap: 0.8rem; margin: 0.42rem 0; }
+        .funnel-label { font-size: 0.8rem; color: #cbd5e1; font-weight: 600; }
+        .funnel-track { height: 22px; background: rgba(30,41,59,0.6); border-radius: 6px; overflow: hidden; }
+        .funnel-bar { height: 100%; border-radius: 6px; }
+        .funnel-val { font-size: 0.85rem; color: #f8fafc; font-weight: 700; text-align:right; font-family: 'JetBrains Mono', monospace; }
+
+        /* tabs */
+        .stTabs [data-baseweb="tab-list"] { gap: 0.3rem; border-bottom: 1px solid rgba(148,163,184,0.14); }
+        .stTabs [data-baseweb="tab"] { padding: 0.55rem 1.05rem; color: #94a3b8; font-weight: 600; background: transparent; }
+        .stTabs [aria-selected="true"] { color: #fbbf24 !important; }
+        .stTabs [data-baseweb="tab-highlight"] { background-color: #f59e0b !important; }
+
+        /* buttons */
+        .stButton > button[kind="primary"], .stDownloadButton > button[kind="primary"] {
+            background: linear-gradient(90deg, #f59e0b, #f97316); color: #090d16; font-weight: 700; border: 0;
+            box-shadow: 0 6px 18px rgba(245,158,11,0.25);
         }
-        .badge {
-            display: inline-block;
-            padding: 0.22rem 0.72rem;
-            border-radius: 999px;
-            font-size: 0.75rem;
-            font-weight: 800;
-            letter-spacing: 0.06em;
-            vertical-align: middle;
-            margin-right: 0.55rem;
+        .stButton > button[kind="secondary"], .stDownloadButton > button {
+            border: 1px solid rgba(148,163,184,0.2); background: rgba(15,23,42,0.7); color: #e2e8f0;
         }
-        .badge-live {
-            background: rgba(249, 115, 22, 0.2);
-            color: #fb923c;
-            border: 1px solid rgba(249, 115, 22, 0.6);
-        }
-        .badge-replay {
-            background: rgba(245, 158, 11, 0.16);
-            color: #fbbf24;
-            border: 1px solid rgba(245, 158, 11, 0.5);
-        }
-        .badge-unknown {
-            background: rgba(148, 163, 184, 0.16);
-            color: #94a3b8;
-            border: 1px solid rgba(148, 163, 184, 0.4);
-        }
-        .telemetry-strip {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 0.5rem;
-            margin: 0.5rem 0 0.8rem 0;
-        }
-        .telemetry-pill {
-            padding: 0.25rem 0.68rem;
-            border-radius: 8px;
-            font-size: 0.78rem;
-            font-weight: 600;
-            background: rgba(15, 23, 42, 0.9);
-            color: #fde68a;
-            border: 1px solid rgba(245, 158, 11, 0.3);
-        }
+        div[data-testid="stExpander"] details { border: 1px solid rgba(148,163,184,0.14); border-radius: 12px; background: rgba(15,23,42,0.5); }
+        div[data-testid="stVideo"] video, div[data-testid="stImage"] img { border-radius: 10px; }
         div[data-testid="stMetric"] {
-            background: linear-gradient(180deg, rgba(17, 24, 39, 0.92) 0%, rgba(12, 18, 32, 0.92) 100%);
-            border: 1px solid rgba(245, 158, 11, 0.22);
-            padding: 0.85rem 1rem;
-            border-radius: 12px;
+            background: rgba(17,24,39,0.85); border: 1px solid rgba(148,163,184,0.12); border-radius: 12px; padding: 0.7rem 0.9rem;
         }
-        div[data-testid="stMetricLabel"] {
-            font-size: 0.78rem;
-            font-weight: 600;
-            color: #94a3b8;
-            text-transform: uppercase;
-            letter-spacing: 0.04em;
-        }
-        div[data-testid="stMetricValue"] {
-            font-size: 1.55rem;
-            font-weight: 800;
-            color: #fbbf24;
-        }
-        .stTabs [data-baseweb="tab-list"] {
-            gap: 0.5rem;
-            border-bottom: 1px solid rgba(245, 158, 11, 0.22);
-        }
-        .stTabs [data-baseweb="tab"] {
-            background: rgba(17, 24, 39, 0.7);
-            border-radius: 8px 8px 0 0;
-            padding: 0.5rem 1rem;
-            color: #cbd5e1;
-            font-weight: 600;
-        }
-        .stTabs [aria-selected="true"] {
-            background: rgba(245, 158, 11, 0.16) !important;
-            color: #fbbf24 !important;
-            border-bottom: 2px solid #f59e0b !important;
-        }
-        .stButton > button[kind="primary"] {
-            background: linear-gradient(90deg, #f59e0b 0%, #f97316 100%);
-            color: #090d16;
-            font-weight: 800;
-            border: none;
-            box-shadow: 0 4px 14px rgba(245, 158, 11, 0.35);
-        }
-        .switcher-header {
-            padding: 0.7rem 1.05rem;
-            border-radius: 10px;
-            background: rgba(245, 158, 11, 0.12);
-            border: 1px solid rgba(245, 158, 11, 0.45);
-            margin-bottom: 0.5rem;
-            font-size: 0.86rem;
-            color: #fde68a;
-        }
-        .switcher-header strong {
-            color: #fbbf24;
-            letter-spacing: 0.04em;
-            text-transform: uppercase;
-            font-size: 0.8rem;
-        }
-        .keyframe-card {
-            padding: 0.6rem 0.75rem;
-            border-radius: 10px;
-            border: 1px solid rgba(245, 158, 11, 0.25);
-            background: rgba(17, 24, 39, 0.88);
-            margin-top: 0.35rem;
-            font-size: 0.82rem;
-            color: #e2e8f0;
-            line-height: 1.38;
-        }
+        div[data-testid="stMetricValue"] { color: #fbbf24; font-weight: 800; }
+
+        /* sidebar */
+        .side-title { font-size: 0.7rem; font-weight: 700; color: #f59e0b; text-transform: uppercase; letter-spacing: 0.12em; margin: 0.4rem 0 0.4rem 0; }
+        .side-foot { font-size: 0.76rem; color: #64748b; line-height: 1.5; }
+        .side-foot a { color: #fbbf24; text-decoration: none; }
         </style>
         """,
         unsafe_allow_html=True,
     )
+
+
+def styled(chart: alt.TopLevelMixin) -> alt.TopLevelMixin:
+    """Apply the dashboard's dark chart theme to any Altair chart."""
+    return (
+        chart.configure(background="transparent", font="Inter")
+        .configure_view(stroke=None)
+        .configure_axis(
+            labelColor=SLATE,
+            titleColor="#64748b",
+            titleFontWeight=500,
+            titleFontSize=11,
+            labelFontSize=11,
+            gridColor="rgba(148,163,184,0.10)",
+            domainColor="rgba(148,163,184,0.22)",
+            tickColor="rgba(148,163,184,0.22)",
+        )
+        .configure_legend(labelColor="#cbd5e1", titleColor=SLATE, labelFontSize=11, symbolType="circle")
+    )
+
+
+def tiles(items: list[tuple[str, str, str, bool]]) -> None:
+    """Render a row of stat tiles: (label, value, sub, accent)."""
+    cells = "".join(
+        f'<div class="tile"><div class="tile-label">{html.escape(lbl)}</div>'
+        f'<div class="tile-value{" accent" if accent else ""}">{html.escape(val)}</div>'
+        f'<div class="tile-sub">{html.escape(sub)}</div></div>'
+        for lbl, val, sub, accent in items
+    )
+    st.markdown(f'<div class="tiles">{cells}</div>', unsafe_allow_html=True)
+
+
+def eyebrow(text: str, first: bool = False) -> None:
+    st.markdown(f'<div class="eyebrow{" first" if first else ""}">{html.escape(text)}</div>', unsafe_allow_html=True)
+
+
+# --------------------------------------------------------------------------- #
+# data
+# --------------------------------------------------------------------------- #
 
 
 @st.cache_data(ttl=5)
@@ -291,15 +351,14 @@ def load_events(db_path: str, mtime: float) -> pd.DataFrame:
         return pd.DataFrame()
     conn = sqlite3.connect(db_path)
     try:
-        df = pd.read_sql_query("SELECT * FROM events ORDER BY video_ts", conn)
+        return pd.read_sql_query("SELECT * FROM events ORDER BY video_ts", conn)
     finally:
         conn.close()
-    return df
 
 
 @st.cache_data(ttl=5)
 def load_runs_table(db_path: str, mtime: float) -> dict[str, dict]:
-    """Load persisted run metadata from SQLite `runs` table if it exists."""
+    """Persisted run metadata from the SQLite `runs` table, if present."""
     if not Path(db_path).exists():
         return {}
     conn = sqlite3.connect(db_path)
@@ -316,10 +375,6 @@ def load_runs_table(db_path: str, mtime: float) -> dict[str, dict]:
         conn.close()
 
 
-def clock(seconds: float) -> str:
-    return f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
-
-
 def load_last_run() -> dict:
     """The run record auditor.py writes. Missing or corrupt means no claim."""
     if not LAST_RUN.exists():
@@ -330,51 +385,40 @@ def load_last_run() -> dict:
         return {}
 
 
-def friendly_run_title(run: dict) -> str:
-    """Readable label for the footage switcher without fabricating provenance."""
-    mode = str(run.get("mode", "")).lower()
+def clock(seconds: float) -> str:
+    return f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
+
+
+def site_for(run: dict) -> tuple[str, str, str]:
+    """(kind, place, why) for a run, derived from its source."""
     src = str(run.get("source") or "")
-    desc = str(run.get("description") or "")
+    for vid, info in SITES.items():
+        if vid in src:
+            return info
+    if "dot.ca.gov" in src:
+        return ("Highway Corridor", "Caltrans Hwy 51 · Sacramento CA", "High-motion HLS feed: stress-tests the gate.")
+    if "i-traffic.co.za" in src:
+        return ("Highway Corridor", "SANRAL i-TRAFFIC · South Africa", "Snapshot camera polled on an interval.")
+    if "yard_real" in src:
+        return ("Loading Bay", "Stock footage · Mixkit", "Short recorded clip of a truck arriving at a warehouse bay.")
+    if src.isdigit():
+        return ("Local Camera", f"Device {src}", "Local webcam capture.")
+    return ("Camera", Path(src).name or src or "Unknown source", "")
+
+
+def run_label(run: dict, detections: int) -> str:
+    kind, place, _ = site_for(run)
+    short = place.split(" · ")[0]
     dur = run.get("duration")
-    dur_str = f" · {int(round(float(dur)))}s" if dur else ""
-
-    if mode == "live":
-        if "DnUFAShZKus" in src:
-            name = "Live Freight Border (Peace Bridge)"
-        elif "FHJH2yMe6Hw" in src:
-            name = "Live Rail Yard (Amsterdam)"
-        elif "M09NaBVPjAI" in src:
-            name = "Live Container Port (Rotterdam)"
-        elif "ec6xgmuW1dw" in src:
-            name = "Live Container Port (Southampton)"
-        elif "QO-hO_kwwmY" in src:
-            name = "Live RoRo Ferry Terminal (Southampton)"
-        elif "laKzBnfVIsQ" in src:
-            name = "Live Freight Rail Yard (Bailey Yard)"
-        elif "dot.ca.gov" in src:
-            name = "Live Highway (Caltrans HLS)"
-        elif "i-traffic.co.za" in src:
-            name = "Live Highway (SANRAL)"
-        elif src.isdigit():
-            name = f"Live Webcam ({src})"
-        else:
-            name = desc or "Live Stream"
-        return f"🔴 {name}{dur_str}"
-
-    if mode == "replay":
-        if "yard_real" in src:
-            name = "Freight Truck Bay Replay"
-        else:
-            name = desc or Path(src).name or "Recorded Footage"
-        return f"🎞️ {name}{dur_str}"
-
-    return f"⚪ Run {run.get('run_id', '?')}"
+    dur_s = f" · {int(round(float(dur)))}s" if dur else ""
+    hits = f" · {detections} hit{'s' if detections != 1 else ''}"
+    tag = "" if str(run.get("mode", "")).lower() == "live" else "  (replay)"
+    return f"{kind} — {short}{dur_s}{hits}{tag}"
 
 
 def build_run_catalog(events: pd.DataFrame, runs_db: dict[str, dict], last_run: dict) -> list[dict]:
-    """Build an ordered list of runs (newest first) without ever mixing them."""
+    """All runs, merged from events, the runs table and last_run.json. Never mixed."""
     catalog: dict[str, dict] = {}
-
     if "run_id" in events.columns:
         for run_id, grp in events.groupby("run_id", sort=False):
             rid = str(run_id)
@@ -392,40 +436,22 @@ def build_run_catalog(events: pd.DataFrame, runs_db: dict[str, dict], last_run: 
                 "gate_threshold": None,
                 "cadence": None,
             }
-
     for rid, meta in runs_db.items():
-        merged = {**catalog.get(rid, {}), **{k: v for k, v in meta.items() if v is not None}}
-        catalog[rid] = merged
-
+        catalog[rid] = {**catalog.get(rid, {}), **{k: v for k, v in meta.items() if v is not None}}
     last_rid = str(last_run.get("run_id") or "")
     if last_rid:
-        merged = {**catalog.get(last_rid, {}), **{k: v for k, v in last_run.items() if v is not None}}
-        catalog[last_rid] = merged
-
-    ordered = sorted(catalog.values(), key=lambda r: str(r.get("run_id", "")), reverse=True)
-    # Put verified runs (with mode live/replay) ahead of unverified legacy runs, with last_run first.
-    if last_rid:
-        top = [r for r in ordered if str(r.get("run_id")) == last_rid]
-        verified = [
-            r for r in ordered
-            if str(r.get("run_id")) != last_rid and str(r.get("mode", "")).lower() in {"live", "replay"}
-        ]
-        legacy = [
-            r for r in ordered
-            if str(r.get("run_id")) != last_rid and str(r.get("mode", "")).lower() not in {"live", "replay"}
-        ]
-        ordered = top + verified + legacy
-    return ordered
+        catalog[last_rid] = {**catalog.get(last_rid, {}), **{k: v for k, v in last_run.items() if v is not None}}
+    return sorted(catalog.values(), key=lambda r: str(r.get("run_id", "")), reverse=True)
 
 
 def run_age(run: dict) -> str:
     ended = run.get("ended")
     if not ended:
-        return "at an unknown time"
+        return "unknown"
     try:
         stamp = datetime.fromisoformat(str(ended))
     except ValueError:
-        return "at an unknown time"
+        return "unknown"
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     seconds = (datetime.now(timezone.utc) - stamp).total_seconds()
@@ -438,71 +464,17 @@ def run_age(run: dict) -> str:
     return f"{int(seconds // 86400)} days ago"
 
 
-def show_provenance(run: dict) -> None:
-    """Say plainly whether what is on screen was live, when, and from where."""
-    mode = str(run.get("mode", "")).lower()
-    sampled = run.get("sampled", 0) or 0
-    gated = run.get("gated", 0) or 0
-    calls = run.get("calls", 0) or 0
-    thresh = run.get("gate_threshold")
-    cadence = run.get("cadence")
-    meta_str = (
-        f"run={run.get('run_id', '—')} · sampled={sampled} · gated={gated} · "
-        f"calls={calls} · thresh={thresh if thresh is not None else '—'} · "
-        f"cadence={f'{cadence}s' if cadence is not None else '—'}"
-    )
-
-    if mode == "live":
-        st.markdown(
-            f'<div class="provenance-card">'
-            f'<div><span class="badge badge-live">🔴 LIVE CAPTURE</span>'
-            f'<strong>Captured {run_age(run)}</strong> from '
-            f'<code>{run.get("source", "unknown source")}</code></div>'
-            f'<div class="provenance-meta">{meta_str}</div>'
-            f"</div>",
-            unsafe_allow_html=True,
-        )
-        st.caption(
-            "Recorded once from a real live stream and replayed from the exact frames received. "
-            "Nothing here is simulated."
-        )
-    elif mode == "replay":
-        st.markdown(
-            f'<div class="provenance-card">'
-            f'<div><span class="badge badge-replay">🎞️ REPLAY</span>'
-            f'<strong>Analysed {run_age(run)}</strong> from recorded footage '
-            f'<code>{run.get("source", "unknown file")}</code></div>'
-            f'<div class="provenance-meta">{meta_str}</div>'
-            f"</div>",
-            unsafe_allow_html=True,
-        )
-        st.caption(
-            "Replay mode reads a recorded video file and can be re-annotated without additional API calls."
-        )
-    else:
-        st.markdown(
-            f'<div class="provenance-card">'
-            f'<div><span class="badge badge-unknown">⚪ NO RUN RECORD</span>'
-            f"Legacy run without provenance metadata — refusing to claim it was live.</div>"
-            f'<div class="provenance-meta">{meta_str}</div>'
-            f"</div>",
-            unsafe_allow_html=True,
-        )
+# --------------------------------------------------------------------------- #
+# legacy reconciliation helpers (kept for the test-suite and CLI users)
+# --------------------------------------------------------------------------- #
 
 
 def sighting_table(events: pd.DataFrame, cooldown_s: float = SIGHTING_COOLDOWN_S) -> pd.DataFrame:
-    """Collapse detections into distinct visits per plate.
-
-    A visit whose plate could not be read is kept and labelled UNREAD. Dropping
-    it would quietly turn "we could not identify this truck" into "no truck
-    came", which is the one conclusion the camera does not support.
-    """
+    """Collapse detections into distinct visits per plate; unreadable plates stay UNREAD."""
     cols = ["plate", "video_ts", "confidence"]
     if events.empty:
         return pd.DataFrame(columns=cols)
-
     hits = events[events["vehicle_present"] == 1].sort_values("video_ts")
-
     rows, last_seen = [], {}
     for row in hits.itertuples():
         raw = row.plate_text
@@ -512,881 +484,770 @@ def sighting_table(events: pd.DataFrame, cooldown_s: float = SIGHTING_COOLDOWN_S
         if previous is None or row.video_ts - previous >= cooldown_s:
             rows.append({"plate": plate, "video_ts": row.video_ts, "confidence": row.confidence})
         last_seen[plate] = row.video_ts
-
     return pd.DataFrame(rows, columns=cols)
 
 
 def reconcile_df(observed: pd.DataFrame, invoice: pd.DataFrame) -> pd.DataFrame:
-    """Compare observed visits against an invoice DataFrame with ZAR exposure."""
+    """Compare observed visits with an invoice. UNREAD visits make shortfalls 'unconfirmed'."""
     required = {"plate", "trip_id", "amount_zar"}
     if invoice.empty or not required.issubset(invoice.columns):
         return pd.DataFrame()
-
     inv = invoice.copy()
     inv["plate"] = inv["plate"].astype(str).str.strip().str.upper()
-
-    billed = inv.groupby("plate").agg(
-        billed_trips=("trip_id", "count"),
-        billed_zar=("amount_zar", "sum"),
-    )
+    billed = inv.groupby("plate").agg(billed_trips=("trip_id", "count"), billed_zar=("amount_zar", "sum"))
     known = observed[observed["plate"] != "UNREAD"] if not observed.empty else observed
     seen = (
         known.groupby("plate").size().rename("observed_visits")
         if not known.empty
         else pd.Series(dtype=int, name="observed_visits")
     )
-
-    table = billed.join(seen, how="outer").fillna(
-        {"billed_trips": 0, "billed_zar": 0, "observed_visits": 0}
-    )
+    table = billed.join(seen, how="outer").fillna({"billed_trips": 0, "billed_zar": 0, "observed_visits": 0})
     table["billed_trips"] = table["billed_trips"].astype(int)
     table["observed_visits"] = table["observed_visits"].astype(int)
     table["variance"] = table["observed_visits"] - table["billed_trips"]
     unread = int((observed["plate"] == "UNREAD").sum()) if not observed.empty else 0
-
-    def _verdict(v: int) -> str:
-        if v == 0:
-            return "matches"
-        if v > 0:
-            return "billed short"
-        return "unconfirmed" if unread else "billed over"
-
-    table["verdict"] = table["variance"].map(_verdict)
-
-    # Financial exposure: average rate per billed trip * shortfall trips
-    avg_rate = table.apply(
-        lambda r: (r["billed_zar"] / r["billed_trips"]) if r["billed_trips"] > 0 else 0.0,
-        axis=1,
+    table["verdict"] = table["variance"].map(
+        lambda v: "matches" if v == 0 else ("billed short" if v > 0 else ("unconfirmed" if unread else "billed over"))
     )
-    table["at_risk_zar"] = table.apply(
-        lambda r: round(abs(r["variance"]) * avg_rate.loc[r.name], 0) if r["variance"] < 0 else 0.0,
-        axis=1,
-    )
-
-    def _action(row) -> str:
-        v = row["verdict"]
-        if v == "matches":
-            return "Approve for payment"
-        if v == "unconfirmed":
-            return f"Review {unread} UNREAD visit(s) on footage before approving"
-        if v == "billed over":
-            return f"Dispute {abs(int(row['variance']))} unverified trip(s) (R{row['at_risk_zar']:,.0f})"
-        return "Confirm extra visit(s) not yet invoiced"
-
-    table["action"] = table.apply(_action, axis=1)
     return table.sort_values("variance", ascending=False)
 
 
-def reconcile(observed: pd.DataFrame, invoice_path: Path) -> pd.DataFrame:
-    if not invoice_path.exists():
-        return pd.DataFrame()
-    return reconcile_df(observed, pd.read_csv(invoice_path))
+# --------------------------------------------------------------------------- #
+# charts
+# --------------------------------------------------------------------------- #
+
+
+def outcome_of(row) -> str:
+    if row.get("vlm_called") == 1:
+        if isinstance(row.get("error"), str) and row["error"] and row["error"] != "dry-run":
+            return "API error (logged)"
+        if row.get("vehicle_present") == 1:
+            return "Vehicle confirmed"
+        return "No vehicle"
+    if row.get("gated") == 1:
+        return "Motion, no call"
+    return "Static (free)"
 
 
 def build_motion_chart(events: pd.DataFrame, threshold: float | None) -> alt.Chart:
-    """Interactive Altair timeline: motion score, gate threshold, and VLM calls."""
-    df = events[["video_ts", "motion_score", "gated", "vlm_called", "vehicle_present", "scene"]].copy()
-    df["status"] = "Static (free)"
-    df.loc[df["gated"] == 1, "status"] = "Motion gated"
-    df.loc[df["vlm_called"] == 1, "status"] = "VLM called (no vehicle / error)"
-    df.loc[df["vehicle_present"] == 1, "status"] = "Vehicle detected"
+    df = events[["video_ts", "motion_score", "gated", "vlm_called", "vehicle_present", "scene", "error"]].copy()
+    df["status"] = [outcome_of(r) for r in df.to_dict("records")]
+    df["scene"] = df["scene"].fillna("")
 
-    base = alt.Chart(df).encode(
-        x=alt.X("video_ts:Q", title="Footage timestamp (seconds)"),
-    )
+    base = alt.Chart(df).encode(x=alt.X("video_ts:Q", title="Seconds into capture"))
     area = base.mark_area(
-        line={"color": "#fbbf24", "strokeWidth": 2.4},
+        interpolate="monotone",
+        line={"color": AMBER_LIGHT, "strokeWidth": 2},
         color=alt.Gradient(
             gradient="linear",
             stops=[
-                alt.GradientStop(color="rgba(245, 158, 11, 0.38)", offset=0),
-                alt.GradientStop(color="rgba(245, 158, 11, 0.02)", offset=1),
+                alt.GradientStop(color="rgba(245,158,11,0.02)", offset=0),
+                alt.GradientStop(color="rgba(245,158,11,0.32)", offset=1),
             ],
             x1=1, x2=1, y1=1, y2=0,
         ),
     ).encode(
         y=alt.Y("motion_score:Q", title="Motion score"),
         tooltip=[
-            alt.Tooltip("video_ts:Q", title="Time (s)", format=".1f"),
-            alt.Tooltip("motion_score:Q", title="Motion score", format=".2f"),
+            alt.Tooltip("video_ts:Q", title="t (s)", format=".1f"),
+            alt.Tooltip("motion_score:Q", title="Motion", format=".2f"),
             alt.Tooltip("status:N", title="Outcome"),
         ],
     )
-
     layers: list[alt.Chart] = [area]
 
-    calls_df = df[df["vlm_called"] == 1]
-    if not calls_df.empty:
-        points = (
-            alt.Chart(calls_df)
-            .mark_point(filled=True, size=95, stroke="#0f172a", strokeWidth=1)
+    calls = df[df["vlm_called"] == 1]
+    if not calls.empty:
+        layers.append(
+            alt.Chart(calls)
+            .mark_point(filled=True, size=110, stroke=INK, strokeWidth=1.5, opacity=1)
             .encode(
                 x="video_ts:Q",
                 y="motion_score:Q",
                 color=alt.Color(
                     "status:N",
                     scale=alt.Scale(
-                        domain=["Vehicle detected", "VLM called (no vehicle / error)"],
-                        range=["#22c55e", "#f59e0b"],
+                        domain=["Vehicle confirmed", "No vehicle", "API error (logged)"],
+                        range=[GREEN, SLATE, RED],
                     ),
-                    legend=alt.Legend(title="", orient="top"),
+                    legend=alt.Legend(title=None, orient="top-left", direction="horizontal"),
                 ),
                 tooltip=[
-                    alt.Tooltip("video_ts:Q", title="Time (s)", format=".1f"),
-                    alt.Tooltip("motion_score:Q", title="Motion", format=".2f"),
+                    alt.Tooltip("video_ts:Q", title="t (s)", format=".1f"),
                     alt.Tooltip("status:N", title="Outcome"),
-                    alt.Tooltip("scene:N", title="Model scene"),
+                    alt.Tooltip("scene:N", title="Model said"),
                 ],
             )
         )
-        layers.append(points)
-
-    if threshold is not None and threshold > 0:
-        rule_df = pd.DataFrame({"y": [float(threshold)], "label": [f"Gate threshold ({threshold:g})"]})
-        rule = (
-            alt.Chart(rule_df)
-            .mark_rule(color="#f97316", strokeDash=[6, 4], strokeWidth=2.0)
+    if threshold:
+        layers.append(
+            alt.Chart(pd.DataFrame({"y": [float(threshold)]}))
+            .mark_rule(color=ORANGE, strokeDash=[5, 4], strokeWidth=1.6)
             .encode(y="y:Q")
         )
-        layers.append(rule)
-
-    return alt.layer(*layers).properties(height=290).interactive()
+        layers.append(
+            alt.Chart(pd.DataFrame({"y": [float(threshold)], "t": [f"gate threshold {threshold:g}"]}))
+            .mark_text(align="left", dx=6, dy=-7, color=ORANGE, fontSize=10, fontWeight=600)
+            .encode(y="y:Q", x=alt.value(0), text="t:N")
+            .transform_calculate(dummy="0")
+        )
+    return alt.layer(*layers).properties(height=300)
 
 
 def build_activity_strip(events: pd.DataFrame) -> alt.Chart:
-    """Compact horizontal timeline showing Static vs Motion vs Confirmed Vehicle."""
     df = events[["video_ts", "gated", "vlm_called", "vehicle_present"]].copy().sort_values("video_ts")
-    ts = df["video_ts"].tolist()
-    if len(ts) > 1:
-        dt = float(pd.Series(ts).diff().dropna().median())
-    else:
-        dt = 1.0
+    dt = float(df["video_ts"].diff().dropna().median()) if len(df) > 1 else 1.0
     df["end_ts"] = df["video_ts"] + max(dt, 0.25)
     df["state"] = "Static (gate closed)"
     df.loc[df["gated"] == 1, "state"] = "Motion (gate open)"
     df.loc[df["vehicle_present"] == 1, "state"] = "Vehicle confirmed"
-
     return (
         alt.Chart(df)
-        .mark_rect(cornerRadius=2)
+        .mark_rect(cornerRadius=3)
         .encode(
-            x=alt.X("video_ts:Q", title="Timeline (s)"),
+            x=alt.X("video_ts:Q", title=None),
             x2="end_ts:Q",
             color=alt.Color(
                 "state:N",
                 scale=alt.Scale(
                     domain=["Static (gate closed)", "Motion (gate open)", "Vehicle confirmed"],
-                    range=["#334155", "#f59e0b", "#22c55e"],
+                    range=["#1e293b", AMBER, GREEN],
                 ),
-                legend=alt.Legend(title="", orient="top"),
+                legend=alt.Legend(title=None, orient="top-left", direction="horizontal"),
             ),
-            tooltip=[
-                alt.Tooltip("video_ts:Q", title="Time (s)", format=".1f"),
-                alt.Tooltip("state:N", title="State"),
-            ],
+            tooltip=[alt.Tooltip("video_ts:Q", title="t (s)", format=".1f"), alt.Tooltip("state:N", title="State")],
         )
-        .properties(height=68)
+        .properties(height=54)
     )
 
 
-def main() -> None:
-    inject_styles()
+# --------------------------------------------------------------------------- #
+# sections
+# --------------------------------------------------------------------------- #
 
+
+def render_brand(n_live: int) -> None:
     st.markdown(
-        """
-        <div class="hero-header">
-            <div class="hero-eyebrow">Industrial Computer Vision · Cost-Gated Fleet &amp; Yard Telemetry</div>
-            <div class="hero-title">🚚 Ops Auditor</div>
-            <p class="hero-sub">
-                Turns ordinary port, rail, yard, and border cameras into an auditable operations log —
-                measuring vehicle <strong>dwell vs. idle time</strong>, cutting cloud VLM API spend by
-                <strong>35–72%</strong> with a free local OpenCV motion gate, and recording every
-                gate decision in SQLite with verified live/replay provenance.
-            </p>
-            <div class="stack-pills">
-                <span class="stack-pill">OpenCV Local Motion Gate</span>
-                <span class="stack-pill">VidGear + yt-dlp Live Ingest</span>
-                <span class="stack-pill">Gemini VLM + Pydantic JSON</span>
-                <span class="stack-pill">supervision Zones &amp; Tracking</span>
-                <span class="stack-pill">SQLite Audit Trail</span>
-                <span class="stack-pill">FFmpeg H.264 + Altair + Streamlit</span>
+        f"""
+        <div class="brand">
+          <div class="brand-left">
+            <div class="logo">OA</div>
+            <div>
+              <div class="brand-name">Ops Auditor</div>
+              <div class="brand-tag">Cost-gated computer vision for ports, rail yards &amp; freight borders</div>
             </div>
+          </div>
+          <div class="brand-chip"><span class="dot"></span>{n_live} live capture{'s' if n_live != 1 else ''} · SQLite audit trail</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    with st.expander("How Ops Auditor works, Business Value & Quick Demo Guide"):
-        g1, g2, g3 = st.columns(3)
-        with g1:
-            st.markdown(
-                "**1. Business Value**\n"
-                "- **Slash AI camera bills:** Static yards, berths, and docks stop at the free local gate.\n"
-                "- **Expose idle bottlenecks:** Separates *moving* vs *idle* dwell clocks.\n"
-                "- **Full audit trail:** Every frame (skipped or analysed) is logged to SQLite with provenance."
-            )
-        with g2:
-            st.markdown(
-                "**2. Architecture & Stack**\n"
-                "- `ingest.py`: Live HLS, YouTube, RTSP, snapshot cams, webcams, or files.\n"
-                "- `auditor.py`: OpenCV gate + night guard → Gemini VLM → `supervision` + IoU tracking → SQLite + H.264.\n"
-                "- `episodes.py` & `app.py`: Dwell/idle math, gate economics, and real-time live monitor."
-            )
-        with g3:
-            st.markdown(
-                "**3. Try the Demo (3 clicks)**\n"
-                "- **Switch feeds below** between Live Freight Border & Live Rail Yard.\n"
-                "- **Press Play** on the annotated H.264 video in *Feed & Visits*.\n"
-                "- Open **📡 Live Monitor** → click **▶ Start Live Monitor** to watch live frames stream in real time."
-            )
 
-    last_run = load_last_run()
-
-    if not DB.exists():
-        st.warning(
-            f"No database at `{DB}`. Run the auditor first:\n\n"
-            "```\npython auditor.py --source out/yard_real.mp4 --cadence 3 --annotate out/annotated.mp4\n```"
+def render_about() -> None:
+    with st.expander("What this does and how it works"):
+        a, b, c = st.columns(3, gap="large")
+        a.markdown(
+            "**Why it matters**\n\n"
+            "Most yard and port footage is nothing happening. A local OpenCV gate drops static frames "
+            "for free, so the paid vision model only sees real movement. Presence and motion are tracked "
+            "separately, which is what turns footage into **dwell vs. idle** time."
         )
+        b.markdown(
+            "**Pipeline**\n\n"
+            "Live stream (yt-dlp + VidGear) → motion gate + night guard (OpenCV) → Gemini VLM with a "
+            "Pydantic schema → supervision zones & tracking → SQLite audit trail → H.264 video."
+        )
+        c.markdown(
+            "**Try it**\n\n"
+            "Pick a feed below and press play. *Gate economics* shows what the gate saved. "
+            "*Live monitor* connects to a camera now; it takes about 6 seconds to resolve the stream."
+        )
+
+
+def render_run_header(run: dict) -> None:
+    mode = str(run.get("mode", "")).lower()
+    kind, place, why = site_for(run)
+    src = str(run.get("source") or "")
+    if src.startswith("http"):
+        src_html = f'<a href="{html.escape(src)}" target="_blank">open source ↗</a>'
+    else:
+        src_html = html.escape(Path(src).name or src)
+    badge = (
+        '<span class="badge badge-live">● LIVE CAPTURE</span>'
+        if mode == "live"
+        else '<span class="badge badge-replay">REPLAY</span>'
+        if mode == "replay"
+        else '<span class="badge badge-replay">NO RUN RECORD</span>'
+    )
+    dur = run.get("duration")
+    thresh = run.get("gate_threshold")
+    cad = run.get("cadence")
+    st.markdown(
+        f"""
+        <div class="run-card">
+          <div>
+            {badge}
+            <div class="run-title">{html.escape(kind)}</div>
+            <div class="run-place">{html.escape(place)}</div>
+            <div class="run-why">{html.escape(why)}</div>
+          </div>
+          <div class="run-meta">
+            <div><div class="k">Captured</div><div class="v">{run_age(run)}</div></div>
+            <div><div class="k">Length</div><div class="v">{f"{int(round(float(dur)))}s" if dur else "—"}</div></div>
+            <div><div class="k">Gate threshold</div><div class="v">{thresh if thresh is not None else "—"}</div></div>
+            <div><div class="k">Cadence</div><div class="v">{f"{cad:g}s" if cad is not None else "—"}</div></div>
+            <div><div class="k">Run ID</div><div class="v mono" style="font-size:0.8rem">{html.escape(str(run.get("run_id", "—")))}</div></div>
+            <div><div class="k">Source</div><div class="v">{src_html}</div></div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    note = {
+        "live": "Recorded from a real live stream and replayed from the exact frames received. Nothing is simulated.",
+        "replay": "Analysed from a recorded file. Replays can be re-rendered without further API calls.",
+    }.get(mode, "This run has no provenance record, so the dashboard makes no claim that it was live.")
+    st.markdown(f'<div class="prov-note">{note}</div>', unsafe_allow_html=True)
+
+
+def render_feed(run: dict, events: pd.DataFrame, episodes: list[dict]) -> None:
+    video_path = Path(str(run.get("annotated") or VIDEO))
+    web_copy = video_path.with_name(f"{video_path.stem}_web.mp4")
+    if web_copy.exists():
+        video_path = web_copy
+
+    sampled = len(events)
+    gated = int(events["gated"].sum())
+    calls = int(events["vlm_called"].sum())
+    skip_pct = (100.0 * (sampled - gated) / sampled) if sampled else 0.0
+    clip_dur = float(events["video_ts"].max()) if not events.empty else 0.0
+
+    left, right = st.columns([7, 5], gap="large")
+    with left:
+        eyebrow("Annotated footage", first=True)
+        if video_path.exists():
+            st.video(str(video_path))
+            st.markdown(
+                f'<div class="chips">'
+                f'<span class="chip"><b>{clock(clip_dur)}</b> captured</span>'
+                f'<span class="chip"><b>{sampled}</b> frames sampled</span>'
+                f'<span class="chip"><b>{skip_pct:.0f}%</b> filtered free</span>'
+                f'<span class="chip"><b>{calls}</b> paid calls</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown('<div class="note">No annotated video was stored for this run.</div>', unsafe_allow_html=True)
+
+    with right:
+        eyebrow("Visit log", first=True)
+        if episodes:
+            total_dwell = sum(e["dwell_s"] for e in episodes)
+            total_idle = sum(e["idle_s"] for e in episodes)
+            total_move = sum(e["moving_s"] for e in episodes)
+            idle_pct = (100.0 * total_idle / total_dwell) if total_dwell else 0.0
+            tiles(
+                [
+                    ("Visits", str(len(episodes)), "distinct presences", False),
+                    ("Dwell", clock(total_dwell), "time in shot", False),
+                    ("Idle share", f"{idle_pct:.0f}%", f"{clock(total_idle)} stationary", True),
+                ]
+            )
+            mv = (100.0 * total_move / total_dwell) if total_dwell else 0
+            st.markdown(
+                f'<div class="split"><div class="mv" style="width:{mv:.1f}%"></div>'
+                f'<div class="id" style="width:{100 - mv:.1f}%"></div></div>'
+                f'<div class="split-legend"><span><span class="sw" style="background:{GREEN}"></span>Moving {clock(total_move)}</span>'
+                f'<span><span class="sw" style="background:{AMBER}"></span>Idle {clock(total_idle)}</span></div>',
+                unsafe_allow_html=True,
+            )
+            log = pd.DataFrame(episodes)
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "Vehicle": log["plate"],
+                        "In": log["start_ts"].map(clock),
+                        "Out": log["end_ts"].map(clock),
+                        "Dwell": log["dwell_s"].map(clock),
+                        "Idle": log["idle_s"].map(clock),
+                        "Conf.": log["confidence"].map(lambda c: f"{float(c):.0%}"),
+                    }
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+            unread = sum(1 for e in episodes if e["plate"] == "UNREAD")
+            if unread:
+                st.caption(
+                    f"Plates were illegible at this distance, so {'the visit is' if unread == 1 else f'{unread} visits are'} "
+                    "logged as UNREAD rather than guessed."
+                )
+        else:
+            looked = events[(events["vlm_called"] == 1) & (events["error"].isna())]
+            scenes = [s for s in looked["scene"].dropna().tolist() if s]
+            said = f'<span class="quote">“{html.escape(scenes[-1])}”</span>' if scenes else "nothing it could classify"
+            st.markdown(
+                f'<div class="note"><strong>No road vehicles or trains in frame.</strong><br/>'
+                f"The gate opened {gated} times and the model looked {len(looked)} times. Its last read: {said}.<br/><br/>"
+                "Ships and cranes are outside the vehicle schema, so this capture is logged as an idle quay "
+                "rather than padded with guesses.</div>",
+                unsafe_allow_html=True,
+            )
+
+    eyebrow("Frame-by-frame activity")
+    st.altair_chart(styled(build_activity_strip(events)), width="stretch", theme=None)
+
+    render_gate_events(run, events)
+
+
+def render_gate_events(run: dict, events: pd.DataFrame) -> None:
+    """Annotated stills, each paired with the gate event it was rendered from."""
+    frames_dir = Path(str(run.get("keyframes") or ""))
+    stills = sorted(frames_dir.glob("frame_*.png")) if frames_dir.is_dir() else []
+    if not stills:
+        return
+    gated = events[events["gated"] == 1].sort_values("video_ts").to_dict("records")
+    # render_annotation saves one still per gated frame, in time order. Only pair
+    # them when the counts agree; otherwise show the stills without claims.
+    paired = len(gated) == len(stills)
+    items = list(zip(stills, gated)) if paired else [(s, None) for s in stills]
+
+    def rank(item):
+        ev = item[1]
+        if ev is None:
+            return 3
+        o = outcome_of(ev)
+        return {"Vehicle confirmed": 0, "No vehicle": 1, "API error (logged)": 2}.get(o, 3)
+
+    chosen = sorted(items, key=rank)[:6]
+    chosen.sort(key=lambda it: (it[1] or {}).get("video_ts", 0.0) if it[1] else 0.0)
+
+    eyebrow("Gate events · what the model saw")
+    for start in range(0, len(chosen), 3):
+        cols = st.columns(3, gap="medium")
+        for col, (path, ev) in zip(cols, chosen[start : start + 3]):
+            col.image(str(path), width="stretch")
+            if ev is None:
+                continue
+            o = outcome_of(ev)
+            if o == "Vehicle confirmed":
+                tag = f'<span class="tag tag-hit">{html.escape(str(ev.get("vehicle_type") or "vehicle").upper())} {float(ev.get("confidence") or 0):.0%}</span>'
+                body = html.escape(str(ev.get("scene") or ""))
+            elif o == "No vehicle":
+                tag = '<span class="tag tag-none">NO VEHICLE</span>'
+                body = html.escape(str(ev.get("scene") or ""))
+            elif o == "API error (logged)":
+                tag = '<span class="tag tag-err">API 503</span>' if "503" in str(ev.get("error")) else '<span class="tag tag-err">API ERROR</span>'
+                body = "Model unavailable. Logged as an error, not retried or filled in."
+            else:
+                tag = '<span class="tag tag-skip">MOTION</span>'
+                body = "Gate opened inside the cadence window, so no paid call was made."
+            col.markdown(
+                f'<div class="ev"><div class="ev-head"><span class="ev-t">T+{clock(float(ev["video_ts"]))}</span>{tag}</div>{body}</div>',
+                unsafe_allow_html=True,
+            )
+
+
+def render_gate(run: dict, events: pd.DataFrame) -> None:
+    sampled = len(events)
+    gated = int(events["gated"].sum())
+    calls = int(events["vlm_called"].sum())
+    detected = int((events["vehicle_present"] == 1).sum())
+    errors = events[events["error"].notna() & (events["error"] != "dry-run")]
+    filtered = (100.0 * (sampled - calls) / sampled) if sampled else 0.0
+    ok_calls = calls - len(errors[errors["vlm_called"] == 1])
+
+    eyebrow("This capture", first=True)
+    tiles(
+        [
+            ("Frames sampled", f"{sampled:,}", "examined locally", False),
+            ("Never sent to the model", f"{filtered:.0f}%", f"{sampled - calls} of {sampled} frames", True),
+            ("Paid VLM calls", f"{calls:,}", f"{len(errors)} returned errors" if len(errors) else "all answered", False),
+            ("Hit rate", f"{100 * detected / ok_calls:.0f}%" if ok_calls else "—", "answered calls with a vehicle", False),
+        ]
+    )
+
+    left, right = st.columns([5, 7], gap="large")
+    with left:
+        eyebrow("Decision funnel")
+        steps = [
+            ("Frames sampled", sampled, "#334155"),
+            ("Passed motion gate", gated, AMBER),
+            ("Sent to VLM", calls, ORANGE),
+            ("Vehicle confirmed", detected, GREEN),
+        ]
+        top = max(sampled, 1)
+        rows = "".join(
+            f'<div class="funnel-row"><div class="funnel-label">{lbl}</div>'
+            f'<div class="funnel-track"><div class="funnel-bar" style="width:{max(2.0, 100 * n / top):.1f}%;background:{c}">&nbsp;</div></div>'
+            f'<div class="funnel-val">{n}</div></div>'
+            for lbl, n, c in steps
+        )
+        st.markdown(rows, unsafe_allow_html=True)
+
+        eyebrow("Projected at 24/7 for 30 days")
+        dur = float(run.get("duration") or (events["video_ts"].max() if not events.empty else 0) or 0)
+        cost_k = st.number_input(
+            "Assumed cost per 1,000 VLM calls (USD)", min_value=0.0, max_value=100.0, value=0.10, step=0.05, format="%.2f",
+            help="Set this to your model's real image pricing. The projection only scales this run's measured rates.",
+        )
+        if dur > 0 and sampled:
+            month = 30 * 24 * 3600
+            naive = sampled / dur * month
+            gated_calls = calls / dur * month
+            tiles(
+                [
+                    ("Send every frame", f"{naive / 1e6:.2f}M", f"${naive / 1000 * cost_k:,.0f} / month", False),
+                    ("With the gate", f"{gated_calls / 1e6:.2f}M", f"${gated_calls / 1000 * cost_k:,.0f} / month", True),
+                ]
+            )
+            st.caption(
+                f"Scaled from this run: {sampled} frames and {calls} calls in {dur:.0f}s. "
+                "A short capture of a busy scene understates savings on a quiet overnight yard."
+            )
+
+    with right:
+        eyebrow("Motion score against the gate")
+        thresh = run.get("gate_threshold")
+        st.altair_chart(
+            styled(build_motion_chart(events, float(thresh) if thresh is not None else None)),
+            width="stretch",
+            theme=None,
+        )
+        st.caption("Everything under the orange line stayed local and cost nothing. Dots are paid calls and what they returned.")
+
+    eyebrow("Model audit log")
+    log = events[events["vlm_called"] == 1][["video_ts", "vehicle_type", "plate_text", "confidence", "scene", "error"]].copy()
+    if log.empty:
+        st.caption("No paid calls in this run.")
+    else:
+        log["Outcome"] = [outcome_of({**r, "vlm_called": 1}) for r in events[events["vlm_called"] == 1].to_dict("records")]
+        log["Time"] = log["video_ts"].map(clock)
+        log["Plate"] = log["plate_text"].fillna("").replace("", "UNREAD")
+        log.loc[log["Outcome"] != "Vehicle confirmed", "Plate"] = ""
+        log["Note"] = log["scene"].fillna("")
+        log.loc[log["Outcome"] == "API error (logged)", "Note"] = "503: model unavailable, logged and not retried"
+        st.dataframe(
+            log[["Time", "Outcome", "vehicle_type", "Plate", "confidence", "Note"]].rename(
+                columns={"vehicle_type": "Type", "confidence": "Confidence"}
+            ),
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Confidence": st.column_config.ProgressColumn("Confidence", min_value=0.0, max_value=1.0, format="percent"),
+            },
+        )
+
+
+def render_live_monitor() -> None:
+    eyebrow("Connect to a camera", first=True)
+    st.markdown(
+        '<div class="note">Watch the gate and the model work frame by frame on a real public camera, '
+        "or record a full audit run that saves an annotated H.264 video and a SQLite trail. "
+        "Resolving a YouTube live stream takes about 6 seconds before the first frame appears.</div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+
+    live_mode = st.radio(
+        "Mode",
+        ["Watch live (stream to this page)", "Record an audit run (saves H.264 + SQLite)"],
+        horizontal=True,
+    )
+    preset = st.selectbox("Camera", list(SOURCES))
+    spec = SOURCES[preset]
+    kind, place, why = site_for({"source": spec["url"]})
+    if why:
+        st.caption(f"{place} — {why}")
+    custom = st.text_input("Or paste a stream URL, snapshot URL or camera index", value="", placeholder="https://…")
+    source = custom.strip() or str(spec["url"])
+
+    c1, c2, c3 = st.columns(3)
+    duration = c1.slider("Duration (s)", 15, 180, 30, 15)
+    cadence = c2.slider("Seconds between paid calls", 2, 30, 4, 1)
+    threshold = c3.number_input("Gate threshold", min_value=0.5, max_value=30.0, value=float(spec["threshold"]), step=0.5)
+
+    o1, o2, o3 = st.columns(3)
+    zones = ["none"] + [p.relative_to(REPO).as_posix() for p in sorted((REPO / "data").glob("zone*.json"))]
+    default_zone = str(spec["zone"])
+    zone = o1.selectbox("Zone", zones, index=zones.index(default_zone) if default_zone in zones else 0)
+    auto_thresh = o2.checkbox("Auto-calibrate threshold", value=False, help="Estimate the noise floor from the first 8 frames.")
+    night_guard = o3.checkbox("Night / low-contrast guard", value=True, help="Skip dark or washed-out frames before paying for a call.")
+
+    if live_mode.startswith("Watch"):
+        vlm_budget = st.slider("Paid call budget (0 = local gate only, free)", 0, 15, 4, 1)
+        if st.button("Start live monitor", type="primary"):
+            _run_live_monitor(preset, source, duration, cadence, threshold, zone, night_guard, vlm_budget)
+    else:
+        _run_recorded_capture(source, duration, cadence, threshold, zone, auto_thresh, night_guard)
+
+
+def _run_live_monitor(preset, source, duration, cadence, threshold, zone, night_guard, vlm_budget) -> None:
+    import cv2
+    import numpy as np
+    import supervision as sv
+
+    import auditor
+    import ingest
+
+    status_box = st.status(f"Connecting to {preset}…", expanded=True)
+    status_box.write("Resolving the live stream (yt-dlp + CamGear)…")
+
+    client = None
+    if vlm_budget > 0 and os.getenv("GEMINI_API_KEY"):
+        from google import genai
+
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    elif vlm_budget > 0:
+        status_box.write("GEMINI_API_KEY is not set, so only the free local gate will run.")
+
+    kpi_slot = st.empty()
+    vp_col, log_col = st.columns([3, 2], gap="large")
+    frame_slot = vp_col.empty()
+    log_slot = log_col.empty()
+
+    try:
+        src_obj = ingest.open_source(source)
+    except (SystemExit, Exception) as exc:
+        status_box.update(label="Could not connect to the stream", state="error")
+        st.error(f"Could not open the stream: {exc}")
         return
 
+    status_box.write("Connected. Sampling frames through the motion gate…")
+    status_box.update(label="Live monitoring…", state="running")
+    gate_obj = auditor.MotionGate(threshold=threshold)
+    sampled_n = gated_n = calls_n = det_n = 0
+    last_call = -1e9
+    last_box = None
+    last_label = ""
+    live_logs: list[str] = []
+    zone_ann = None
+    box_ann = sv.BoxAnnotator(thickness=2, color=auditor.SV_CYAN)
+    lbl_ann = sv.LabelAnnotator(color=auditor.SV_CYAN, text_color=auditor.SV_INK, text_scale=0.5, text_thickness=1, text_padding=6)
+
+    try:
+        for vts, frame in auditor.iter_frames(src_obj, 1.5, float(duration)):
+            sampled_n += 1
+            h, w = frame.shape[:2]
+            if zone != "none" and zone_ann is None:
+                zone_obj, _, _ = auditor._load_zone(REPO / zone, w, h)
+                zone_ann = sv.PolygonZoneAnnotator(zone=zone_obj, color=auditor.SV_AMBER, thickness=2, display_in_zone_count=False)
+
+            moved, score = gate_obj.tripped(frame)
+            if moved:
+                gated_n += 1
+                usable = True
+                if night_guard:
+                    usable, _, _ = auditor.frame_quality(frame, min_brightness=28.0, min_contrast=14.0)
+                if usable and client is not None and calls_n < vlm_budget and (vts - last_call) >= cadence:
+                    last_call = vts
+                    calls_n += 1
+                    try:
+                        det = auditor.analyse(client, auditor.DEFAULT_MODEL, frame)
+                        if det.vehicle_present:
+                            det_n += 1
+                            plate = det.plate_text.strip().upper() or "UNREAD"
+                            last_label = f"{det.vehicle_type.upper()} · {plate} {det.confidence:.0%}"
+                            if len(det.box_2d) == 4:
+                                y0, x0, y1, x1 = det.box_2d
+                                last_box = np.array([[x0 / 1000 * w, y0 / 1000 * h, x1 / 1000 * w, y1 / 1000 * h]], dtype=np.float32)
+                            live_logs.insert(0, f"`T+{clock(vts)}` **{det.vehicle_type}** {det.confidence:.0%} — {det.scene}")
+                        else:
+                            last_box = None
+                            live_logs.insert(0, f"`T+{clock(vts)}` no vehicle — {det.scene}")
+                    except Exception as exc:
+                        live_logs.insert(0, f"`T+{clock(vts)}` API error `{type(exc).__name__}`, logged")
+
+            vis = frame.copy()
+            if zone_ann is not None:
+                vis = zone_ann.annotate(vis)
+            if last_box is not None:
+                d_sv = sv.Detections(xyxy=last_box, class_id=np.array([0]))
+                vis = box_ann.annotate(vis, d_sv)
+                vis = lbl_ann.annotate(vis, d_sv, labels=[last_label])
+            auditor._panel(
+                vis, 16, 16,
+                [
+                    ("LIVE MONITOR", auditor.CYAN),
+                    (f"T+{clock(vts)}  GATE: {'MOVING' if moved else 'STATIC'}  {score:.1f}", auditor.WHITE if moved else (160, 160, 160)),
+                    (f"CALLS {calls_n}/{vlm_budget}  VEHICLES {det_n}", auditor.AMBER),
+                ],
+            )
+            frame_slot.image(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB), width="stretch")
+
+            skip_now = (100.0 * (sampled_n - gated_n) / sampled_n) if sampled_n else 0.0
+            with kpi_slot.container():
+                tiles(
+                    [
+                        ("Elapsed", clock(vts), f"of {clock(duration)}", False),
+                        ("Filtered free", f"{skip_now:.0f}%", f"{sampled_n - gated_n} of {sampled_n} frames", True),
+                        ("Motion", f"{score:.1f}", "moving" if moved else "static", False),
+                        ("Calls / hits", f"{calls_n} / {det_n}", f"budget {vlm_budget}", False),
+                    ]
+                )
+            log_slot.markdown(
+                "**Model reads**\n\n" + ("\n\n".join(live_logs[:8]) if live_logs else "_Waiting for motion above the threshold…_")
+            )
+    except Exception as exc:
+        status_box.update(label="Stream interrupted", state="error")
+        st.error(f"The stream stopped: {exc}")
+    else:
+        status_box.update(
+            label=f"Done: {sampled_n} frames, {gated_n} past the gate, {calls_n} calls, {det_n} vehicles",
+            state="complete",
+        )
+    finally:
+        src_obj.close()
+
+
+def _run_recorded_capture(source, duration, cadence, threshold, zone, auto_thresh, night_guard) -> None:
+    stamp = datetime.now().strftime("%H%M%S")
+    command = [
+        sys.executable, "auditor.py",
+        "--source", source, "--mode", "live", "--duration", str(duration),
+        "--gate-fps", "2", "--gate-threshold", str(threshold), "--cadence", str(cadence),
+        "--max-calls", str(max(2, int(duration / cadence) + 2)),
+        "--save-frames", f"out/live_frames_{stamp}", "--frames-dir", f"out/live_keyframes_{stamp}",
+        "--annotate", f"out/live_{stamp}.mp4",
+    ]
+    if zone != "none":
+        command += ["--zone", zone]
+    if auto_thresh:
+        command += ["--auto-threshold"]
+    if night_guard:
+        command += ["--night-guard"]
+
+    def quote(part: str) -> str:
+        return f'"{part}"' if " " in part else part
+
+    lines = [quote(command[0]), command[1]]
+    i = 2
+    while i < len(command):
+        if command[i].startswith("--") and i + 1 < len(command) and not command[i + 1].startswith("--"):
+            lines.append(f"{command[i]} {quote(command[i + 1])}")
+            i += 2
+        else:
+            lines.append(quote(command[i]))
+            i += 1
+    with st.expander("Equivalent PowerShell command"):
+        st.code(" `\n  ".join(lines), language="powershell")
+
+    if st.button("Record audit run", type="primary"):
+        with st.status("Capturing from the live source…", expanded=True) as status:
+            try:
+                proc = subprocess.run(command, cwd=str(REPO), capture_output=True, text=True, timeout=duration + 300)
+            except subprocess.TimeoutExpired:
+                status.update(label="Capture timed out", state="error")
+                st.error("The capture exceeded its time budget and was stopped.")
+                return
+            output = (proc.stdout or "")[-6000:]
+            if proc.stderr:
+                output += "\n--- stderr ---\n" + proc.stderr[-3000:]
+            st.code(output or "(no output)", language="text")
+            if proc.returncode == 0:
+                status.update(label="Capture finished", state="complete")
+                st.success("Saved and transcoded to H.264. Reload the page to see it in the feed list.")
+            else:
+                status.update(label="Capture failed", state="error")
+                st.error(f"auditor.py exited with code {proc.returncode}. Nothing was substituted for missing frames.")
+
+
+# --------------------------------------------------------------------------- #
+# main
+# --------------------------------------------------------------------------- #
+
+
+def main() -> None:
+    inject_styles()
+
+    if not DB.exists():
+        render_brand(0)
+        st.warning(f"No database at `{DB}`. Run `auditor.py` first.")
+        return
     mtime = DB.stat().st_mtime
     all_events = load_events(str(DB), mtime)
     if all_events.empty:
+        render_brand(0)
         st.info("The database is empty. Run the auditor to populate it.")
         return
 
-    runs_db = load_runs_table(str(DB), mtime)
-    all_catalog = build_run_catalog(all_events, runs_db, last_run)
+    all_catalog = build_run_catalog(all_events, load_runs_table(str(DB), mtime), load_last_run())
+    hits_by_run = all_events[all_events["vehicle_present"] == 1].groupby("run_id").size().to_dict()
+    live_runs = [r for r in all_catalog if str(r.get("mode", "")).lower() == "live"]
 
-    # Sidebar toggle to include short replay / legacy runs (defaults to showcasing live logistics runs)
     with st.sidebar:
-        st.header("Auditor controls")
-        live_runs = [r for r in all_catalog if str(r.get("mode", "")).lower() == "live"]
-        show_all_runs = st.checkbox(
-            "Include short replay & legacy runs",
-            value=not bool(live_runs),
-            help="Show older short stock clips and legacy runs alongside live logistics captures.",
+        st.markdown('<div class="side-title">Display</div>', unsafe_allow_html=True)
+        show_all = st.toggle("Include replay & legacy runs", value=not bool(live_runs))
+
+    catalog = all_catalog if show_all else (live_runs or all_catalog)
+    # Strongest evidence first: live before replay, then most confirmed detections.
+    catalog = sorted(
+        catalog,
+        key=lambda r: (str(r.get("mode", "")).lower() != "live", -hits_by_run.get(str(r["run_id"]), 0)),
+    )
+
+    render_brand(len(live_runs))
+
+    # fleet-wide ribbon, live captures only
+    live_ids = {str(r["run_id"]) for r in live_runs}
+    live_ev = all_events[all_events["run_id"].isin(live_ids)]
+    if not live_ev.empty:
+        n = len(live_ev)
+        c = int(live_ev["vlm_called"].sum())
+        tiles(
+            [
+                ("Live captures", str(len(live_runs)), "ports · rail · border", False),
+                ("Frames analysed", f"{n:,}", "all checked locally", False),
+                ("Kept off the paid API", f"{100 * (n - c) / n:.0f}%", f"{n - c} of {n} frames", True),
+                ("Vehicles confirmed", str(int((live_ev["vehicle_present"] == 1).sum())), f"from {c} paid calls", False),
+            ]
         )
 
-    catalog = all_catalog if show_all_runs else (live_runs or all_catalog)
-    run_ids = [str(r["run_id"]) for r in catalog]
+    render_about()
+
+    eyebrow("Camera feed")
+    ids = [str(r["run_id"]) for r in catalog]
     by_id = {str(r["run_id"]): r for r in catalog}
-
-    # Allow programmatic switching (e.g. "Switch to Truck Run" button in Invoice tab)
-    if "selected_run_id" not in st.session_state or st.session_state["selected_run_id"] not in by_id:
-        st.session_state["selected_run_id"] = run_ids[0]
-
-    # Prominent, unmistakable top Footage / Stream Switcher
-    st.markdown(
-        '<div class="switcher-header">'
-        '<strong>🎥 Switch Active Camera Feed</strong> &nbsp;·&nbsp; '
-        f'Click any of the <strong>{len(catalog)} captured stream(s)</strong> below to inspect its video, dwell clocks &amp; gate savings '
-        '(or open <strong>📡 Live Monitor</strong> to stream any of 8 live logistics cameras in real time).'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-    if len(catalog) > 1:
+    with st.container(key="feedswitch"):
         selected_id = st.radio(
-            "Select captured stream",
-            options=run_ids,
-            index=run_ids.index(st.session_state["selected_run_id"]),
-            format_func=lambda rid: friendly_run_title(by_id[rid]),
+            "Camera feed",
+            options=ids,
+            format_func=lambda rid: run_label(by_id[rid], hits_by_run.get(rid, 0)),
             horizontal=True,
             label_visibility="collapsed",
-            key="footage_switcher",
-            help="Switch between verified live captures and recorded replays. Each run is strictly isolated.",
         )
-        st.session_state["selected_run_id"] = selected_id
-    else:
-        selected_id = run_ids[0]
-
     run = by_id[selected_id]
-
-    # Strictly scope events to the selected run_id.
-    events = all_events
-    if selected_id and "run_id" in events.columns:
-        scoped = events[events["run_id"] == selected_id]
-        if not scoped.empty:
-            events = scoped
-
+    events = all_events[all_events["run_id"] == selected_id]
     episodes = build_episodes(events)
 
-    # Sidebar: Cost model + Audit exports + Run summary
     with st.sidebar:
-        st.caption(f"Active run: `{selected_id}`")
-        cost_per_1k = st.number_input(
-            "VLM cost per 1,000 calls (USD)",
-            min_value=0.0,
-            max_value=50.0,
-            value=0.10,
-            step=0.05,
-            format="%.2f",
-            help="Used to estimate savings from the local motion gate.",
-        )
-
-        st.divider()
-        st.subheader("Audit exports")
+        st.markdown('<div class="side-title">Export this run</div>', unsafe_allow_html=True)
         st.download_button(
-            "Download events CSV",
-            data=events.to_csv(index=False).encode("utf-8"),
-            file_name=f"ops_auditor_events_{selected_id}.csv",
-            mime="text/csv",
-            width="stretch",
+            "Events CSV", data=events.to_csv(index=False).encode("utf-8"),
+            file_name=f"ops_auditor_events_{selected_id}.csv", mime="text/csv", width="stretch",
         )
         if episodes:
             st.download_button(
-                "Download visits CSV",
-                data=pd.DataFrame(episodes).to_csv(index=False).encode("utf-8"),
-                file_name=f"ops_auditor_visits_{selected_id}.csv",
-                mime="text/csv",
-                width="stretch",
+                "Visits CSV", data=pd.DataFrame(episodes).to_csv(index=False).encode("utf-8"),
+                file_name=f"ops_auditor_visits_{selected_id}.csv", mime="text/csv", width="stretch",
             )
-
-        st.divider()
-        st.caption(
-            f"**{len(catalog)} run(s)** recorded in `{DB.name}`. "
-            "Use the footage switcher above to compare live streams against recorded yard replays."
+        st.markdown(
+            f'<div class="side-foot" style="margin-top:1.4rem">'
+            f"{len(all_catalog)} runs in <code>{DB.name}</code>. Every sampled frame is logged, "
+            f'including the ones the gate kept away from the model.<br/><br/><a href="{REPO_URL}" target="_blank">GitHub repository ↗</a></div>',
+            unsafe_allow_html=True,
         )
 
-    show_provenance(run)
+    render_run_header(run)
 
-    feed, gate, capture = st.tabs(
-        ["📹 Feed & Visits", "📊 Gate Economics", "📡 Live Monitor"]
-    )
-
+    feed, gate, live = st.tabs(["Feed & visits", "Gate economics", "Live monitor"])
     with feed:
-        video_path = Path(str(run.get("annotated") or VIDEO))
-        web_copy = video_path.with_name(f"{video_path.stem}_web.mp4")
-        if web_copy.exists():
-            video_path = web_copy
-
-        sampled = len(events)
-        gated = int(events["gated"].sum())
-        calls = int(events["vlm_called"].sum())
-        skip_pct = (100.0 * (sampled - gated) / sampled) if sampled else 0.0
-        clip_dur = float(events["video_ts"].max()) if not events.empty else 0.0
-
-        left, right = st.columns([11, 12], gap="large")
-        with left:
-            if video_path.exists():
-                st.video(str(video_path))
-                st.markdown(
-                    f'<div class="telemetry-strip">'
-                    f'<span class="telemetry-pill">⏱️ {clock(clip_dur)} footage</span>'
-                    f'<span class="telemetry-pill">🎯 {skip_pct:.0f}% filtered free</span>'
-                    f'<span class="telemetry-pill">🤖 {calls} VLM calls</span>'
-                    f'<span class="telemetry-pill">🎞️ {sampled} sampled</span>'
-                    f"</div>",
-                    unsafe_allow_html=True,
-                )
-                if not web_copy.exists():
-                    st.caption(
-                        "OpenCV writes `mp4v`, which browsers may refuse. Run "
-                        f"`python demo/webify.py {run.get('annotated') or VIDEO}` for H.264."
-                    )
-            else:
-                st.info(
-                    "No annotated video stored for this run. Switch to another footage run above "
-                    "or run with `--annotate out/annotated.mp4`."
-                )
-
-        with right:
-            st.subheader("Visit & dwell log")
-            if episodes:
-                total_dwell = sum(e["dwell_s"] for e in episodes)
-                total_idle = sum(e["idle_s"] for e in episodes)
-                unread_visits = sum(1 for e in episodes if e["plate"] == "UNREAD")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Visits", len(episodes))
-                m2.metric("Total dwell", clock(total_dwell))
-                m3.metric(
-                    "Idle time on camera",
-                    clock(total_idle),
-                    help="Time a vehicle was in shot without motion",
-                )
-
-                log = pd.DataFrame(episodes)
-                display_log = pd.DataFrame(
-                    {
-                        "Plate / ID": log["plate"],
-                        "Entered": log["start_ts"].map(clock),
-                        "Left": log["end_ts"].map(clock),
-                        "Dwell": log["dwell_s"].map(clock),
-                        "Idle": log["idle_s"].map(clock),
-                        "Moving": log["moving_s"].map(clock),
-                        "Hits": log["detections"],
-                        "Confidence": log["confidence"],
-                    }
-                )
-                st.dataframe(
-                    display_log,
-                    width="stretch",
-                    hide_index=True,
-                    column_config={
-                        "Confidence": st.column_config.ProgressColumn(
-                            "Confidence",
-                            min_value=0.0,
-                            max_value=1.0,
-                            format="%.0f%%",
-                        ),
-                    },
-                )
-                if unread_visits:
-                    st.caption(
-                        f"{unread_visits} of {len(episodes)} visit(s) had illegible plates — "
-                        "tracked honestly as `UNREAD` rather than guessed or dropped."
-                    )
-            else:
-                st.info("No vehicles were confirmed during this run.")
-
-            st.markdown("**Frame-by-frame activity strip**")
-            st.altair_chart(build_activity_strip(events), width="stretch")
-
-        # Keyframes paired with actual VLM observations
-        frames = Path(str(run.get("keyframes") or ""))
-        stills = sorted(frames.glob("frame_*.png"))[:6] if frames.is_dir() else []
-        if stills:
-            st.divider()
-            st.subheader("Annotated key frames & model notes")
-            det_rows = events[events["vehicle_present"] == 1].sort_values("video_ts").to_dict("records")
-            for start in range(0, len(stills), 3):
-                batch = stills[start : start + 3]
-                cols = st.columns(len(batch))
-                for offset, (col, path) in enumerate(zip(cols, batch)):
-                    idx = start + offset
-                    col.image(str(path), width="stretch")
-                    if idx < len(det_rows):
-                        d = det_rows[idx]
-                        vtype = str(d.get("vehicle_type") or "vehicle").title()
-                        conf = float(d.get("confidence") or 0.0)
-                        scene = str(d.get("scene") or "").strip()
-                        ts_str = clock(float(d.get("video_ts") or 0.0))
-                        col.markdown(
-                            f'<div class="keyframe-card">'
-                            f'<strong>T+{ts_str} · {vtype} ({conf:.0%})</strong><br/>'
-                            f'{scene or "Motion-triggered capture"}'
-                            f"</div>",
-                            unsafe_allow_html=True,
-                        )
-                    else:
-                        col.caption(path.stem)
-        elif SHEET.exists():
-            st.divider()
-            st.subheader("Key frames")
-            st.image(str(SHEET), width="stretch")
-
+        render_feed(run, events, episodes)
     with gate:
-        sampled = len(events)
-        gated = int(events["gated"].sum())
-        calls = int(events["vlm_called"].sum())
-        skipped = sampled - gated
-        detected = int((events["vehicle_present"] == 1).sum())
-        errors = events[events["error"].notna()]
-        calls_avoided = max(0, sampled - calls)
-        savings_pct = (100.0 * calls_avoided / sampled) if sampled else 0.0
-        est_cost = (calls / 1000.0) * cost_per_1k
-        saved_cost = (calls_avoided / 1000.0) * cost_per_1k
-
-        st.subheader("Motion gate funnel")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Frames sampled", f"{sampled:,}")
-        c2.metric("Passed the gate", f"{gated:,}", help="Frames with real movement above threshold")
-        c3.metric("VLM calls", f"{calls:,}", help="Paid cloud calls actually made")
-        c4.metric(
-            "Noise filtered",
-            f"{100 * skipped / sampled:.0f}%" if sampled else "—",
-            help="Static frames dropped locally at zero cost",
-        )
-
-        e1, e2, e3, e4 = st.columns(4)
-        e1.metric(
-            "Calls avoided",
-            f"{calls_avoided:,}",
-            delta=f"{savings_pct:.0f}% saved",
-            help="Frames handled locally by motion gate + cadence without calling the VLM",
-        )
-        e2.metric(
-            "Run VLM cost",
-            f"${est_cost:.4f}",
-            delta=f"-${saved_cost:.4f} saved",
-            delta_color="normal",
-        )
-        e3.metric(
-            "Detection hit rate",
-            f"{100 * detected / calls:.0f}%" if calls else "—",
-            help="Share of paid VLM calls that confirmed a vehicle",
-        )
-        e4.metric(
-            "Errors / guards",
-            f"{len(errors):,}",
-            help="API errors or low-light/dry-run guard skips logged honestly",
-        )
-
-        st.divider()
-
-        left, right = st.columns([2, 1], gap="large")
-        with left:
-            st.subheader("Motion score & gate threshold")
-            thresh = run.get("gate_threshold")
-            chart = build_motion_chart(events, float(thresh) if thresh is not None else None)
-            st.altair_chart(chart, width="stretch")
-            st.caption(
-                "Red dashed line = gate threshold. Everything below it is free. "
-                "Green dots = confirmed vehicle detections; amber dots = VLM calls with no vehicle or an API error."
-            )
-
-        with right:
-            st.subheader("Detections by vehicle type")
-            if detected:
-                counts = (
-                    events[events["vehicle_present"] == 1]["vehicle_type"]
-                    .fillna("unknown")
-                    .value_counts()
-                    .rename_axis("Vehicle type")
-                    .reset_index(name="Count")
-                )
-                bar = (
-                    alt.Chart(counts)
-                    .mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, color="#f59e0b")
-                    .encode(
-                        x=alt.X("Vehicle type:N", title=""),
-                        y=alt.Y("Count:Q", title="Detections"),
-                        tooltip=["Vehicle type", "Count"],
-                    )
-                    .properties(height=270)
-                )
-                st.altair_chart(bar, width="stretch")
-            else:
-                st.info("No vehicles detected yet.")
-
-        st.subheader("Model audit log")
-        readable = events[events["vehicle_present"] == 1][
-            ["video_ts", "vehicle_type", "plate_text", "confidence", "scene"]
-        ].copy()
-        if not readable.empty:
-            readable["video_ts"] = readable["video_ts"].map(clock)
-            readable["plate_text"] = readable["plate_text"].replace("", "UNREAD").fillna("UNREAD")
-            readable = readable.rename(
-                columns={
-                    "video_ts": "Time",
-                    "vehicle_type": "Type",
-                    "plate_text": "Plate",
-                    "confidence": "Confidence",
-                    "scene": "Scene description",
-                }
-            )
-            st.dataframe(
-                readable.tail(50),
-                width="stretch",
-                hide_index=True,
-                column_config={
-                    "Confidence": st.column_config.ProgressColumn(
-                        "Confidence", min_value=0.0, max_value=1.0, format="%.0f%%"
-                    ),
-                },
-            )
-        else:
-            st.write("No vehicle detections logged in this run.")
-
-        if not errors.empty:
-            with st.expander(f"Errors & guard skips ({len(errors)})"):
-                err_df = errors[["video_ts", "error"]].copy()
-                err_df["video_ts"] = err_df["video_ts"].map(clock)
-                st.dataframe(err_df.tail(20), width="stretch", hide_index=True)
-
-    with capture:
-        st.subheader("Live Stream Monitor & Capture")
-        st.write(
-            "Connect directly to a **real live camera** to watch the motion gate and cloud VLM "
-            "run frame-by-frame in real time, or run a full recorded audit capture that saves "
-            "an H.264 annotated video and SQLite audit trail."
-        )
-
-        live_mode = st.radio(
-            "Mode",
-            ["🔴 Real-Time Stream Monitor (watch live)", "📥 Full Recorded Audit Capture (saves H.264 video)"],
-            horizontal=True,
-        )
-
-        preset = st.selectbox("Select live logistics camera (8 presets)", list(SOURCES))
-        spec = SOURCES[preset]
-        if spec.get("use_case"):
-            st.caption(f"🎯 **Why this stream matters:** {spec['use_case']}")
-        custom = st.text_input(
-            "Or paste a stream, snapshot URL or camera index",
-            value="",
-            placeholder="https://...",
-        )
-        source = custom.strip() or str(spec["url"])
-
-        c1, c2, c3 = st.columns(3)
-        duration = c1.slider("Duration (s)", 15, 180, 45, 15)
-        cadence = c2.slider("Cadence (s)", 2, 30, 4, 1)
-        threshold = c3.number_input(
-            "Gate threshold",
-            min_value=0.5,
-            max_value=30.0,
-            value=float(spec["threshold"]),
-            step=0.5,
-        )
-
-        opt1, opt2, opt3 = st.columns(3)
-        zones = ["none"] + [
-            p.relative_to(REPO).as_posix()
-            for p in sorted((REPO / "data").glob("zone*.json"))
-        ]
-        default_zone = str(spec["zone"])
-        zone = opt1.selectbox(
-            "Zone polygon", zones, index=zones.index(default_zone) if default_zone in zones else 0
-        )
-        auto_thresh = opt2.checkbox(
-            "Auto-calibrate threshold",
-            value=False,
-            help="Estimate camera noise floor from the first 8 frames automatically.",
-        )
-        night_guard = opt3.checkbox(
-            "Night / low-contrast guard",
-            value=True,
-            help="Skip dark or washed-out frames before spending a VLM API call.",
-        )
-
-        if live_mode.startswith("🔴"):
-            vlm_budget = st.slider(
-                "Live VLM call budget (0 = free local motion gate only)",
-                0,
-                15,
-                6,
-                1,
-            )
-            if st.button("▶ Start Live Monitor", type="primary"):
-                import cv2
-                import numpy as np
-                import supervision as sv
-
-                import auditor
-                import ingest
-
-                status_box = st.status(
-                    f"Connecting to live stream (`{preset}`)…", expanded=True
-                )
-                status_box.write("1/3 Resolving live video stream via `yt-dlp` + `CamGear` (takes ~5–8s)…")
-
-                client = None
-                if vlm_budget > 0 and os.getenv("GEMINI_API_KEY"):
-                    from google import genai
-
-                    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-                elif vlm_budget > 0:
-                    status_box.write("⚠️ `GEMINI_API_KEY` not set — running free local motion gate only.")
-
-                kpi_slot = st.empty()
-                vp_col, log_col = st.columns([3, 2], gap="large")
-                frame_slot = vp_col.empty()
-                log_slot = log_col.empty()
-
-                src_obj = None
-                try:
-                    src_obj = ingest.open_source(source)
-                except (SystemExit, Exception) as exc:
-                    status_box.update(label="Could not connect to live stream", state="error")
-                    st.error(f"Could not open live stream: {exc}")
-                else:
-                    status_box.write("2/3 Stream connected — sampling frames through local OpenCV motion gate…")
-                    status_box.update(label="🔴 Live monitoring in progress…", state="running")
-                    gate_obj = auditor.MotionGate(threshold=threshold)
-                    sampled_n = gated_n = calls_n = det_n = 0
-                    last_call = -1e9
-                    last_det_box = None
-                    last_det_label = ""
-                    live_logs: list[str] = []
-                    zone_obj = None
-                    zone_ann = None
-                    box_ann = sv.BoxAnnotator(thickness=2, color=auditor.SV_CYAN)
-                    lbl_ann = sv.LabelAnnotator(
-                        color=auditor.SV_CYAN,
-                        text_color=auditor.SV_INK,
-                        text_scale=0.5,
-                        text_thickness=1,
-                        text_padding=6,
-                    )
-
-                    try:
-                        for vts, frame in auditor.iter_frames(src_obj, 1.5, float(duration)):
-                            sampled_n += 1
-                            h, w = frame.shape[:2]
-                            if zone != "none" and zone_obj is None:
-                                zone_obj, zname, _ = auditor._load_zone(REPO / zone, w, h)
-                                zone_ann = sv.PolygonZoneAnnotator(
-                                    zone=zone_obj, color=auditor.SV_AMBER, thickness=2, display_in_zone_count=False
-                                )
-
-                            moved, score = gate_obj.tripped(frame)
-                            if moved:
-                                gated_n += 1
-                                usable = True
-                                if night_guard:
-                                    usable, _, _ = auditor.frame_quality(frame, min_brightness=28.0, min_contrast=14.0)
-                                if (
-                                    usable
-                                    and client is not None
-                                    and calls_n < vlm_budget
-                                    and (vts - last_call) >= cadence
-                                ):
-                                    last_call = vts
-                                    calls_n += 1
-                                    try:
-                                        det = auditor.analyse(client, auditor.DEFAULT_MODEL, frame)
-                                        if det.vehicle_present:
-                                            det_n += 1
-                                            plate = det.plate_text.strip().upper() or "UNREAD"
-                                            last_det_label = f"{det.vehicle_type.upper()} · {plate} ({det.confidence:.0%})"
-                                            if len(det.box_2d) == 4:
-                                                y0, x0, y1, x1 = det.box_2d
-                                                last_det_box = np.array(
-                                                    [[x0 / 1000 * w, y0 / 1000 * h, x1 / 1000 * w, y1 / 1000 * h]],
-                                                    dtype=np.float32,
-                                                )
-                                            live_logs.insert(
-                                                0,
-                                                f"**T+{clock(vts)}** · `{det.vehicle_type}` ({det.confidence:.0%}) — {det.scene}",
-                                            )
-                                        else:
-                                            last_det_box = None
-                                            live_logs.insert(0, f"**T+{clock(vts)}** · No vehicle ({det.scene})")
-                                    except Exception as exc:
-                                        live_logs.insert(0, f"**T+{clock(vts)}** · API error: `{type(exc).__name__}`")
-
-                            vis = frame.copy()
-                            if zone_ann is not None:
-                                vis = zone_ann.annotate(vis)
-                            if last_det_box is not None:
-                                d_sv = sv.Detections(xyxy=last_det_box, class_id=np.array([0]))
-                                vis = box_ann.annotate(vis, d_sv)
-                                vis = lbl_ann.annotate(vis, d_sv, labels=[last_det_label])
-
-                            auditor._panel(
-                                vis,
-                                16,
-                                16,
-                                [
-                                    ("LIVE MONITOR", auditor.CYAN),
-                                    (
-                                        f"T+{clock(vts)}  GATE: {'MOVING' if moved else 'STATIC (FREE)'}  SCORE: {score:.1f}",
-                                        auditor.WHITE if moved else (160, 160, 160),
-                                    ),
-                                    (f"VLM CALLS: {calls_n}/{vlm_budget}  VEHICLES: {det_n}", auditor.AMBER),
-                                ],
-                            )
-                            frame_slot.image(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB), width="stretch")
-
-                            skip_now = (100.0 * (sampled_n - gated_n) / sampled_n) if sampled_n else 0.0
-                            with kpi_slot.container():
-                                k1, k2, k3, k4 = st.columns(4)
-                                k1.metric("Live elapsed", clock(vts))
-                                k2.metric("Filtered free", f"{skip_now:.0f}%")
-                                k3.metric("Motion score", f"{score:.1f}", delta="MOVING" if moved else "STATIC", delta_color="off")
-                                k4.metric("VLM calls / hits", f"{calls_n} / {det_n}")
-
-                            log_slot.markdown(
-                                "#### Live VLM detections\n"
-                                + ("\n\n".join(live_logs[:8]) if live_logs else "_Waiting for motion above threshold…_")
-                            )
-                    except Exception as exc:
-                        status_box.update(label="Live stream interrupted", state="error")
-                        st.error(f"Stream stopped with error: {exc}")
-                    else:
-                        status_box.update(
-                            label=f"Live monitor complete — {sampled_n} frames, {calls_n} VLM calls, {det_n} detections",
-                            state="complete",
-                        )
-                        st.success(
-                            f"Live monitor finished ({sampled_n} frames sampled, {gated_n} gated, "
-                            f"{calls_n} VLM calls, {det_n} vehicles confirmed)."
-                        )
-                    finally:
-                        if src_obj is not None:
-                            src_obj.close()
-        else:
-            stamp = datetime.now().strftime("%H%M%S")
-            frames_dir = f"out/live_frames_{stamp}"
-            keyframes_dir = f"out/live_keyframes_{stamp}"
-            video_out = f"out/live_{stamp}.mp4"
-            max_calls = max(2, int(duration / cadence) + 2)
-
-            command = [
-                sys.executable,
-                "auditor.py",
-                "--source", source,
-                "--mode", "live",
-                "--duration", str(duration),
-                "--gate-fps", "2",
-                "--gate-threshold", str(threshold),
-                "--cadence", str(cadence),
-                "--max-calls", str(max_calls),
-                "--save-frames", frames_dir,
-                "--frames-dir", keyframes_dir,
-                "--annotate", video_out,
-            ]
-            if zone != "none":
-                command += ["--zone", zone]
-            if auto_thresh:
-                command += ["--auto-threshold"]
-            if night_guard:
-                command += ["--night-guard"]
-
-            def quote(part: str) -> str:
-                return f'"{part}"' if " " in part else part
-
-            lines = [quote(command[0]), command[1]]
-            i = 2
-            while i < len(command):
-                if (
-                    command[i].startswith("--")
-                    and i + 1 < len(command)
-                    and not command[i + 1].startswith("--")
-                ):
-                    lines.append(f"{command[i]} {quote(command[i + 1])}")
-                    i += 2
-                else:
-                    lines.append(quote(command[i]))
-                    i += 1
-            st.code(" `\n  ".join(lines), language="powershell")
-            st.caption(
-                "Live runs save every frame they sampled and automatically transcode the annotated "
-                "output to browser-playable H.264."
-            )
-
-            if st.button("Run recorded capture", type="primary"):
-                with st.status("Capturing from the live source…", expanded=True) as status:
-                    try:
-                        proc = subprocess.run(
-                            command,
-                            cwd=str(REPO),
-                            capture_output=True,
-                            text=True,
-                            timeout=duration + 300,
-                        )
-                    except subprocess.TimeoutExpired:
-                        status.update(label="Capture timed out", state="error")
-                        st.error("The capture exceeded its time budget and was stopped.")
-                    else:
-                        output = (proc.stdout or "")[-6000:]
-                        if proc.stderr:
-                            output += "\n--- stderr ---\n" + proc.stderr[-3000:]
-                        st.code(output or "(no output)", language="text")
-                        if proc.returncode == 0:
-                            status.update(label="Capture finished", state="complete")
-                            st.success(
-                                "Run finished and transcoded to H.264. Reload to view it in Feed."
-                            )
-                            if st.button("Reload dashboard"):
-                                st.rerun()
-                        else:
-                            status.update(label="Capture failed", state="error")
-                            st.error(
-                                f"`auditor.py` exited with code {proc.returncode}. "
-                                "Nothing was substituted for the missing frames."
-                            )
+        render_gate(run, events)
+    with live:
+        render_live_monitor()
 
 
 if __name__ == "__main__":

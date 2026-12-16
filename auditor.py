@@ -58,15 +58,17 @@ PROMPT = (
     "to 0-1000."
 )
 
-CYAN = (255, 230, 0)
-AMBER = (0, 190, 255)
-WHITE = (245, 245, 245)
-INK = (16, 18, 22)
+# Overlay palette matches the dashboard: amber accents on navy ink.
+# (Names are kept for compatibility; CYAN is now the primary accent.)
+CYAN = (36, 191, 251)    # BGR for #fbbf24 (amber 400)
+AMBER = (22, 115, 249)   # BGR for #f97316 (safety orange)
+WHITE = (245, 241, 241)
+INK = (22, 13, 9)        # BGR for #090d16 (navy ink)
 
 # supervision colours are RGB, not OpenCV BGR.
-SV_CYAN = sv.Color(r=0, g=230, b=255)
-SV_AMBER = sv.Color(r=255, g=190, b=0)
-SV_INK = sv.Color(r=16, g=18, b=22)
+SV_CYAN = sv.Color(r=245, g=158, b=11)    # box + label: amber 500
+SV_AMBER = sv.Color(r=203, g=213, b=225)  # zone outline: muted slate, so boxes stand out
+SV_INK = sv.Color(r=9, g=13, b=22)
 
 
 class Detection(BaseModel):
