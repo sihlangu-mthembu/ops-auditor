@@ -35,35 +35,53 @@ LAST_RUN = Path(os.getenv("AUDITOR_LAST_RUN", "data/last_run.json"))
 REPO = Path(__file__).resolve().parent
 
 SOURCES = {
-    "Peace Bridge — US/Canada Freight Border Crossing (Live)": {
-        "url": "https://www.youtube.com/watch?v=DnUFAShZKus",
-        "zone": "data/zone_border_bridge.json",
-        "threshold": 2.0,
+    "Port of Rotterdam — Amazonehaven Container Terminal (Live)": {
+        "url": "https://www.youtube.com/watch?v=M09NaBVPjAI",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.2,
+        "use_case": "Container quay & straddle-carrier dwell — berth idle time costs $10k+/hr.",
     },
     "Amsterdam Rail Yard — Freight & Passenger (Live)": {
         "url": "https://www.youtube.com/watch?v=FHJH2yMe6Hw",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
+        "use_case": "Track occupancy & train dwell — separates stationary platform idle from movement.",
     },
-    "Port of Rotterdam — Amazonehaven Container Terminal (Live)": {
-        "url": "https://www.youtube.com/watch?v=M09NaBVPjAI",
-        "zone": "data/zone_yard_live.json",
-        "threshold": 1.5,
+    "Peace Bridge — US/Canada Freight Border Crossing (Live)": {
+        "url": "https://www.youtube.com/watch?v=DnUFAShZKus",
+        "zone": "data/zone_border_bridge.json",
+        "threshold": 2.0,
+        "use_case": "International freight border — tracks truck crossings and customs queue buildup.",
     },
     "Port of Southampton — Container Port Box Cam (Live)": {
         "url": "https://www.youtube.com/watch?v=ec6xgmuW1dw",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
+        "use_case": "Deep-water container berth — tracks ship turnaround and quay crane activity.",
+    },
+    "Southampton RoRo Ferry Terminal — Red Funnel (Live)": {
+        "url": "https://www.youtube.com/watch?v=QO-hO_kwwmY",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.5,
+        "use_case": "RoRo vehicle ferry terminal — monitors berth turnaround and loading-lane dwell.",
+    },
+    "Bailey Freight Rail Yard — North Platte, NE (Live)": {
+        "url": "https://www.youtube.com/watch?v=laKzBnfVIsQ",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.5,
+        "use_case": "Union Pacific freight classification yard — monitors locomotive & freight consist dwell.",
     },
     "Caltrans HLS — Hwy 51 Freight Corridor (Sacramento)": {
         "url": "https://wzmedia.dot.ca.gov/D3/51_Exposition_Blvd_OC_SAC51_SB.stream/playlist.m3u8",
         "zone": "data/zone_highway.json",
         "threshold": 8.0,
+        "use_case": "Highway corridor throughput — demonstrates high-motion gate filtering on HLS.",
     },
     "Local webcam — device index 0": {
         "url": "0",
         "zone": "data/zone_yard.json",
         "threshold": 2.5,
+        "use_case": "Local camera — test motion gating and dwell tracking on your own dock or desk.",
     },
 }
 
@@ -237,6 +255,21 @@ def inject_styles() -> None:
             border: none;
             box-shadow: 0 4px 14px rgba(245, 158, 11, 0.35);
         }
+        .switcher-header {
+            padding: 0.7rem 1.05rem;
+            border-radius: 10px;
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(245, 158, 11, 0.45);
+            margin-bottom: 0.5rem;
+            font-size: 0.86rem;
+            color: #fde68a;
+        }
+        .switcher-header strong {
+            color: #fbbf24;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            font-size: 0.8rem;
+        }
         .keyframe-card {
             padding: 0.6rem 0.75rem;
             border-radius: 10px;
@@ -315,6 +348,10 @@ def friendly_run_title(run: dict) -> str:
             name = "Live Container Port (Rotterdam)"
         elif "ec6xgmuW1dw" in src:
             name = "Live Container Port (Southampton)"
+        elif "QO-hO_kwwmY" in src:
+            name = "Live RoRo Ferry Terminal (Southampton)"
+        elif "laKzBnfVIsQ" in src:
+            name = "Live Freight Rail Yard (Bailey Yard)"
         elif "dot.ca.gov" in src:
             name = "Live Highway (Caltrans HLS)"
         elif "i-traffic.co.za" in src:
@@ -740,20 +777,27 @@ def main() -> None:
     if "selected_run_id" not in st.session_state or st.session_state["selected_run_id"] not in by_id:
         st.session_state["selected_run_id"] = run_ids[0]
 
-    # Prominent top Footage Switcher so visitors can showcase different runs immediately
+    # Prominent, unmistakable top Footage / Stream Switcher
+    st.markdown(
+        '<div class="switcher-header">'
+        '<strong>🎥 Switch Active Camera Feed</strong> &nbsp;·&nbsp; '
+        f'Click any of the <strong>{len(catalog)} captured stream(s)</strong> below to inspect its video, dwell clocks &amp; gate savings '
+        '(or open <strong>📡 Live Monitor</strong> to stream any of 8 live logistics cameras in real time).'
+        "</div>",
+        unsafe_allow_html=True,
+    )
     if len(catalog) > 1:
-        sw_col, _ = st.columns([5, 1])
-        with sw_col:
-            selected_id = st.radio(
-                "Showcase footage / run",
-                options=run_ids,
-                index=run_ids.index(st.session_state["selected_run_id"]),
-                format_func=lambda rid: friendly_run_title(by_id[rid]),
-                horizontal=True,
-                key="footage_switcher",
-                help="Switch between verified live captures and recorded replays. Each run is strictly isolated.",
-            )
-            st.session_state["selected_run_id"] = selected_id
+        selected_id = st.radio(
+            "Select captured stream",
+            options=run_ids,
+            index=run_ids.index(st.session_state["selected_run_id"]),
+            format_func=lambda rid: friendly_run_title(by_id[rid]),
+            horizontal=True,
+            label_visibility="collapsed",
+            key="footage_switcher",
+            help="Switch between verified live captures and recorded replays. Each run is strictly isolated.",
+        )
+        st.session_state["selected_run_id"] = selected_id
     else:
         selected_id = run_ids[0]
 
@@ -1228,8 +1272,10 @@ def main() -> None:
             horizontal=True,
         )
 
-        preset = st.selectbox("Source preset", list(SOURCES))
+        preset = st.selectbox("Select live logistics camera (8 presets)", list(SOURCES))
         spec = SOURCES[preset]
+        if spec.get("use_case"):
+            st.caption(f"🎯 **Why this stream matters:** {spec['use_case']}")
         custom = st.text_input(
             "Or paste a stream, snapshot URL or camera index",
             value="",
