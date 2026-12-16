@@ -107,7 +107,68 @@ CREATE TABLE IF NOT EXISTS events (
     error           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events (run_id);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id          TEXT PRIMARY KEY,
+    mode            TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    description     TEXT,
+    detail          TEXT,
+    started         TEXT,
+    ended           TEXT,
+    sampled         INTEGER,
+    gated           INTEGER,
+    calls           INTEGER,
+    gate_threshold  REAL,
+    cadence         REAL,
+    duration        REAL,
+    annotated       TEXT,
+    frames          TEXT,
+    keyframes       TEXT,
+    zone            TEXT
+);
 """
+
+
+def calibrate_threshold(scores: list[float], floor: float = 1.5, cap: float = 15.0) -> float:
+    """Estimate a motion gate threshold from warmup frame-diff scores.
+
+    Uses median + 3 * MAD (scaled to normal std via 1.4826) so a single moving
+    vehicle during warmup does not blow up the noise floor.
+    """
+    valid = [float(s) for s in scores if s >= 0.0]
+    if not valid:
+        return floor
+    med = float(np.median(valid))
+    mad = float(np.median(np.abs(np.array(valid) - med)))
+    est = med + 3.0 * max(mad * 1.4826, 0.35)
+    return round(min(max(est, floor), cap), 2)
+
+
+def frame_quality(
+    frame: np.ndarray,
+    min_brightness: float = 0.0,
+    min_contrast: float = 0.0,
+    width: int = 320,
+) -> tuple[bool, float, float]:
+    """Return (usable, mean_luma, std_luma) on a downscaled greyscale copy.
+
+    Catches dark night feeds or washed-out headlight/fog frames before paying
+    for a VLM call. When both thresholds are 0, every frame is accepted.
+    """
+    h, w = frame.shape[:2]
+    scale = width / float(w)
+    small = cv2.resize(
+        frame, (width, max(1, int(h * scale))), interpolation=cv2.INTER_AREA
+    )
+    grey = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    mean_luma = float(grey.mean())
+    std_luma = float(grey.std())
+    if min_brightness > 0.0 and mean_luma < min_brightness:
+        return False, mean_luma, std_luma
+    if min_contrast > 0.0 and std_luma < min_contrast:
+        return False, mean_luma, std_luma
+    return True, mean_luma, std_luma
 
 
 class MotionGate:
@@ -179,6 +240,22 @@ def insert(conn: sqlite3.Connection, **row) -> None:
     conn.execute(f"INSERT INTO events ({cols}) VALUES ({marks})", tuple(row.values()))
 
 
+def upsert_run(conn: sqlite3.Connection, meta: dict) -> None:
+    """Persist run provenance in SQLite alongside data/last_run.json."""
+    cols = [
+        "run_id", "mode", "source", "description", "detail",
+        "started", "ended", "sampled", "gated", "calls",
+        "gate_threshold", "cadence", "duration",
+        "annotated", "frames", "keyframes", "zone",
+    ]
+    marks = ", ".join("?" for _ in cols)
+    conn.execute(
+        f"INSERT OR REPLACE INTO runs ({', '.join(cols)}) VALUES ({marks})",
+        tuple(meta.get(c) for c in cols),
+    )
+    conn.commit()
+
+
 # --------------------------------------------------------------------------- #
 # annotation
 # --------------------------------------------------------------------------- #
@@ -208,8 +285,70 @@ def _panel(img, x: int, y: int, lines: list[tuple[str, tuple[int, int, int]]], p
         cy += h + gap
 
 
+class SimpleIoUTracker:
+    """Lightweight IoU tracker for sparse VLM detections.
+
+    Assigns persistent integer tracker_ids across frames without needing
+    heavyweight tracker dependencies. Keeps unmatched tracks alive for
+    `max_age` frames so parked or briefly occluded vehicles keep their ID.
+    """
+
+    def __init__(self, iou_threshold: float = 0.25, max_age: int = 30) -> None:
+        self.iou_threshold = iou_threshold
+        self.max_age = max_age
+        self._next_id = 1
+        self._tracks: dict[int, tuple[np.ndarray, int]] = {}  # id -> (xyxy, age)
+
+    @staticmethod
+    def _iou(a: np.ndarray, b: np.ndarray) -> float:
+        x0 = max(float(a[0]), float(b[0]))
+        y0 = max(float(a[1]), float(b[1]))
+        x1 = min(float(a[2]), float(b[2]))
+        y1 = min(float(a[3]), float(b[3]))
+        inter = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(0.0, float(a[2] - a[0])) * max(0.0, float(a[3] - a[1]))
+        area_b = max(0.0, float(b[2] - b[0])) * max(0.0, float(b[3] - b[1]))
+        denom = area_a + area_b - inter
+        return inter / denom if denom > 0.0 else 0.0
+
+    def update(self, detections: sv.Detections | None) -> sv.Detections | None:
+        # Age existing tracks
+        aged: dict[int, tuple[np.ndarray, int]] = {}
+        for tid, (box, age) in self._tracks.items():
+            if age + 1 <= self.max_age:
+                aged[tid] = (box, age + 1)
+        self._tracks = aged
+
+        if detections is None or len(detections) == 0:
+            return detections
+
+        ids: list[int] = []
+        used: set[int] = set()
+        for box in detections.xyxy:
+            best_tid = None
+            best_iou = self.iou_threshold
+            for tid, (tbox, _) in self._tracks.items():
+                if tid in used:
+                    continue
+                score = self._iou(box, tbox)
+                if score >= best_iou:
+                    best_iou = score
+                    best_tid = tid
+            if best_tid is None:
+                best_tid = self._next_id
+                self._next_id += 1
+            used.add(best_tid)
+            self._tracks[best_tid] = (box.copy(), 0)
+            ids.append(best_tid)
+
+        detections.tracker_id = np.array(ids, dtype=int)
+        return detections
+
+
 def _load_zone(path: Path, width: int, height: int):
-    """Load a normalised polygon and build a supervision PolygonZone."""
+    """Load a normalised polygon (and optional tripwire line) for supervision."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     raw = data["polygon"] if isinstance(data, dict) else data
     name = str(data.get("name", "ZONE")) if isinstance(data, dict) else "ZONE"
@@ -219,9 +358,18 @@ def _load_zone(path: Path, width: int, height: int):
     )
     if len(points) < 3:
         raise SystemExit(f"zone needs at least three points: {path}")
-    return sv.PolygonZone(
+    poly_zone = sv.PolygonZone(
         polygon=points, triggering_anchors=(sv.Position.BOTTOM_CENTER,)
-    ), name
+    )
+    line_zone = None
+    if isinstance(data, dict) and data.get("line") and len(data["line"]) == 2:
+        (x0, y0), (x1, y1) = data["line"]
+        start = sv.Point(x=int(round(float(x0) * width)), y=int(round(float(y0) * height)))
+        end = sv.Point(x=int(round(float(x1) * width)), y=int(round(float(y1) * height)))
+        line_zone = sv.LineZone(
+            start=start, end=end, triggering_anchors=(sv.Position.BOTTOM_CENTER,)
+        )
+    return poly_zone, name, line_zone
 
 
 def _render_frames(source: str, frames_from: Path | None, gate_fps: float):
@@ -250,6 +398,7 @@ def render_annotation(
     gap_s: float = 60.0,
     frames_from: Path | None = None,
     zone_path: Path | None = None,
+    webify_output: bool = True,
 ) -> Path:
     """Draw what the auditor concluded, using supervision for the overlays.
 
@@ -302,8 +451,10 @@ def render_annotation(
     zone = None
     zone_name = "ZONE"
     zone_annotator = None
+    line_zone = None
+    line_annotator = None
     if zone_path:
-        zone, zone_name = _load_zone(zone_path, width, height)
+        zone, zone_name, line_zone = _load_zone(zone_path, width, height)
         zone_annotator = sv.PolygonZoneAnnotator(
             zone=zone,
             color=SV_AMBER,
@@ -312,7 +463,22 @@ def render_annotation(
             text_thickness=1,
             display_in_zone_count=True,
         )
+        if line_zone is not None:
+            line_annotator = sv.LineZoneAnnotator(
+                thickness=2,
+                color=SV_CYAN,
+                text_color=SV_INK,
+                text_scale=0.45,
+                text_thickness=1,
+            )
 
+    tracker = SimpleIoUTracker(iou_threshold=0.2, max_age=max(10, int(frame_fps * 5)))
+    trace_annotator = sv.TraceAnnotator(
+        color=SV_CYAN,
+        position=sv.Position.BOTTOM_CENTER,
+        trace_length=20,
+        thickness=2,
+    )
     box_annotator = sv.BoxAnnotator(thickness=2, color=SV_CYAN)
     label_style = dict(
         color=SV_CYAN,
@@ -368,12 +534,19 @@ def render_annotation(
                     confidence=np.array([conf], dtype=np.float32),
                     class_id=np.array([0], dtype=int),
                 )
+                det = tracker.update(det)
                 if zone is not None:
                     in_zone = bool(zone.trigger(det)[0])
+                if line_zone is not None and det is not None:
+                    line_zone.trigger(det)
                 label_below = y0 < 180
+        else:
+            tracker.update(None)
 
         if zone_annotator is not None:
             frame = zone_annotator.annotate(frame, label=zone_name)
+        if line_annotator is not None and line_zone is not None:
+            frame = line_annotator.annotate(frame, line_counter=line_zone)
 
         # HUD first, so the detection overlay always sits on top of it.
         lines = [
@@ -387,6 +560,13 @@ def render_annotation(
         if zone is not None and det is not None:
             lines.append(
                 (f"ZONE: {'IN' if in_zone else 'OUT'}", AMBER if in_zone else (150, 150, 150))
+            )
+        if line_zone is not None:
+            lines.append(
+                (
+                    f"TRIPS  IN {line_zone.in_count}  OUT {line_zone.out_count}",
+                    CYAN if (line_zone.in_count or line_zone.out_count) else (150, 150, 150),
+                )
             )
         if ep:
             elapsed = video_ts - ep["start_ts"]
@@ -404,7 +584,11 @@ def render_annotation(
 
         if det is not None:
             plate = str(shown["plate_text"] or "").strip().upper() or "UNREAD PLATE"
-            label = f"{plate}  {det.confidence[0]:.0%}"
+            tid = int(det.tracker_id[0]) if det.tracker_id is not None and len(det.tracker_id) else None
+            prefix = f"#{tid} " if tid is not None else ""
+            label = f"{prefix}{plate}  {det.confidence[0]:.0%}"
+            if tid is not None:
+                frame = trace_annotator.annotate(frame, det)
             frame = box_annotator.annotate(frame, det)
             annotator = label_bottom if label_below else label_top
             frame = annotator.annotate(frame, det, labels=[label])
@@ -423,6 +607,15 @@ def render_annotation(
         writer.release()
 
     print(f"annotated video: {out_path}  ({saved} frames exported)")
+    if webify_output:
+        try:
+            from demo.webify import webify
+
+            web_path = webify(out_path)
+            if web_path != out_path:
+                print(f"web-playable copy: {web_path}")
+        except Exception as exc:  # pragma: no cover - optional ffmpeg failure
+            print(f"warning: could not transcode H.264 copy: {exc}", flush=True)
     return out_path
 
 
@@ -465,9 +658,17 @@ def run(args: argparse.Namespace) -> int:
     gate = MotionGate(threshold=args.gate_threshold)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
-    sampled = gated = calls = 0
+    min_brightness = args.min_brightness
+    min_contrast = args.min_contrast
+    if args.night_guard:
+        min_brightness = max(min_brightness, 28.0)
+        min_contrast = max(min_contrast, 14.0)
+
+    sampled = gated = calls = rejected_dark = 0
     last_call_ts = -1e9
     first_sample = True
+    warmup_scores: list[float] = []
+    calibrated = not args.auto_threshold
     started = time.time()
 
     print(f"source: {source.mode.upper()} -- {source.detail}", flush=True)
@@ -487,6 +688,19 @@ def run(args: argparse.Namespace) -> int:
 
             moved, score = gate.tripped(frame)
             wall = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+            if not calibrated:
+                if sampled > 1:  # first frame always scores 0.0
+                    warmup_scores.append(score)
+                if len(warmup_scores) >= args.warmup_frames:
+                    gate.threshold = calibrate_threshold(warmup_scores)
+                    calibrated = True
+                    moved = score >= gate.threshold
+                    print(
+                        f"  auto-threshold calibrated: {gate.threshold:.2f} "
+                        f"(from {len(warmup_scores)} warmup frames)",
+                        flush=True,
+                    )
 
             # One look at startup, regardless of motion. Without it a truck that
             # is already parked when the camera comes up is invisible until it
@@ -509,6 +723,27 @@ def run(args: argparse.Namespace) -> int:
                 continue
 
             gated += 1
+
+            # Night / low-contrast rejection before spending a paid call.
+            if min_brightness > 0.0 or min_contrast > 0.0:
+                usable, mean_luma, std_luma = frame_quality(
+                    frame, min_brightness=min_brightness, min_contrast=min_contrast
+                )
+                if not usable:
+                    rejected_dark += 1
+                    insert(
+                        conn,
+                        run_id=run_id,
+                        video_ts=video_ts,
+                        wall_ts=wall,
+                        motion_score=score,
+                        gated=1,
+                        vlm_called=0,
+                        error=f"low-light/contrast (luma={mean_luma:.1f}, std={std_luma:.1f})",
+                    )
+                    if args.limit and sampled >= args.limit:
+                        break
+                    continue
 
             # Cadence: minimum seconds of footage between two paid calls.
             if video_ts - last_call_ts < args.cadence:
@@ -595,6 +830,8 @@ def run(args: argparse.Namespace) -> int:
     )
     if sampled:
         print(f"gate skipped {100 * (sampled - gated) / sampled:.0f}% of sampled frames")
+    if rejected_dark:
+        print(f"night guard skipped {rejected_dark} low-light/low-contrast frame(s)")
     print(f"db: {db_path.resolve()}")
 
     meta = {
@@ -608,7 +845,7 @@ def run(args: argparse.Namespace) -> int:
         "sampled": sampled,
         "gated": gated,
         "calls": calls,
-        "gate_threshold": args.gate_threshold,
+        "gate_threshold": gate.threshold,
         "cadence": args.cadence,
         "duration": args.duration,
         "annotated": args.annotate or None,
@@ -616,6 +853,7 @@ def run(args: argparse.Namespace) -> int:
         "keyframes": str(args.frames_dir) if args.frames_dir else None,
         "zone": str(args.zone) if args.zone else None,
     }
+    upsert_run(conn, meta)
     (db_path.parent / "last_run.json").write_text(
         json.dumps(meta, indent=2), encoding="utf-8"
     )
@@ -632,6 +870,7 @@ def run(args: argparse.Namespace) -> int:
             args.gap,
             frames_from=Path(args.save_frames) if args.save_frames else None,
             zone_path=Path(args.zone) if args.zone else None,
+            webify_output=not args.no_webify,
         )
 
     conn.close()
@@ -679,6 +918,24 @@ def main() -> int:
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"VLM model (default {DEFAULT_MODEL})")
     p.add_argument("--gate-fps", type=float, default=2.0, help="frames/s examined by the gate")
     p.add_argument("--gate-threshold", type=float, default=2.5, help="motion score that counts as movement")
+    p.add_argument(
+        "--auto-threshold",
+        action="store_true",
+        help="estimate the motion noise floor from the first warmup frames",
+    )
+    p.add_argument(
+        "--warmup-frames",
+        type=int,
+        default=8,
+        help="number of frame diffs used when --auto-threshold is enabled",
+    )
+    p.add_argument(
+        "--night-guard",
+        action="store_true",
+        help="reject dark or low-contrast frames before calling the VLM",
+    )
+    p.add_argument("--min-brightness", type=float, default=0.0, help="minimum mean luma (0-255)")
+    p.add_argument("--min-contrast", type=float, default=0.0, help="minimum luma std-dev")
     p.add_argument("--cadence", type=float, default=15.0, help="minimum video-seconds between VLM calls")
     p.add_argument("--max-calls", type=int, default=200, help="hard stop on paid calls for this run")
     p.add_argument("--limit", type=int, default=0, help="stop after N sampled frames (0 = no limit)")
@@ -690,6 +947,7 @@ def main() -> int:
         help="always analyse the first frame, so a vehicle already parked at startup is not invisible",
     )
     p.add_argument("--annotate", default="", help="write an annotated MP4 with boxes and dwell clocks")
+    p.add_argument("--no-webify", action="store_true", help="skip automatic H.264 transcoding after annotation")
     p.add_argument("--frames-dir", default="", help="also export annotated PNGs of moving frames")
     p.add_argument("--box-hold", type=float, default=2.0, help="hold a box this long after its detection")
     p.add_argument("--gap", type=float, default=60.0, help="gap in seconds that still counts as one visit")

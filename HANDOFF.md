@@ -128,15 +128,18 @@ Default VLM: `gemini-3.5-flash-lite` (`GEMINI_MODEL` overrides). Key in `.env`; 
 
 ## Ranked next steps
 
-1. **Real tracking** — `supervision.ByteTrack` on gated detections, interpolate boxes and derive true movement instead of gate ticks.
-2. **Line-crossing trips** — `supervision.LineZone` replaces the five-minute cooldown proxy; the reconciliation tab then compares crossings to billed trips.
-3. **Auto threshold** — estimate the noise floor from the first N frames (reuse `demo/diag_gate.py`) instead of hand-setting per camera.
-4. **Plate OCR second pass** — only on frames the VLM already flagged (`fast-alpr`/PaddleOCR or a second cloud call), with the same `--max-calls` discipline.
-5. **Night/low-contrast rejection** — cheap histogram check before spending a call.
-6. **Multi-run history** — dashboard run selector; today it deliberately scopes to `last_run.json` to avoid mixing runs.
-7. **Tests** — gate threshold fixtures, `episodes` edge cases, UNREAD reconciliation semantics; `demo/test_app.py` is the starting point.
-8. **CI** — `py_compile`, `demo/test_app.py`, and a keyless dry run (`--dry-run`).
-9. **Deploy** — Streamlit Community Cloud / Fly.io, secrets via env, persistent `out/` storage.
+Completed in latest enhancement pass:
+- **Tracking & Line-crossing zones** — `SimpleIoUTracker` + `supervision.TraceAnnotator` + optional `supervision.LineZone` (`"line": [[x0,y0],[x1,y1]]` in zone JSONs) in `auditor.py`.
+- **Auto threshold & Night/low-contrast guard** — `--auto-threshold` (median + MAD noise floor) and `--night-guard` (`frame_quality` luma/contrast check) in `auditor.py` and the Live capture tab.
+- **Auto H.264 webify** — `render_annotation()` now automatically transcodes to browser-playable `<stem>_web.mp4` via `demo/webify.py` (`--no-webify` to skip).
+- **Multi-run history & Dashboard UX** — SQLite `runs` table + sidebar run selector (strictly isolated per `run_id`), Altair motion-score/threshold/VLM-call chart, gate cost-savings economics, custom invoice CSV upload, and CSV audit exports.
+- **Tests & CI** — `tests/test_ops_auditor.py` (11 unit + keyless `--dry-run` end-to-end tests) and `.github/workflows/ci.yml`.
+
+Remaining next steps:
+
+1. **Plate OCR second pass** — only on frames the VLM already flagged (`fast-alpr`/PaddleOCR or a second cloud call), with the same `--max-calls` discipline.
+2. **Deploy** — Streamlit Community Cloud / Fly.io, secrets via env, persistent `out/` storage.
+3. **Background job queue** — replace blocking subprocess in Live capture tab for multi-user deployment.
 
 ## External resources
 
