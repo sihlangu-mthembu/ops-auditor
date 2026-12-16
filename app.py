@@ -35,20 +35,30 @@ LAST_RUN = Path(os.getenv("AUDITOR_LAST_RUN", "data/last_run.json"))
 REPO = Path(__file__).resolve().parent
 
 SOURCES = {
-    "YouTube live — Amsterdam rail yard (daylight)": {
+    "Peace Bridge — US/Canada Freight Border Crossing (Live)": {
+        "url": "https://www.youtube.com/watch?v=DnUFAShZKus",
+        "zone": "data/zone_border_bridge.json",
+        "threshold": 2.0,
+    },
+    "Amsterdam Rail Yard — Freight & Passenger (Live)": {
         "url": "https://www.youtube.com/watch?v=FHJH2yMe6Hw",
         "zone": "data/zone_yard_live.json",
         "threshold": 1.5,
     },
-    "Caltrans HLS — Hwy 51 at Exposition Blvd (Sacramento)": {
+    "Port of Rotterdam — Amazonehaven Container Terminal (Live)": {
+        "url": "https://www.youtube.com/watch?v=M09NaBVPjAI",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.5,
+    },
+    "Port of Southampton — Container Port Box Cam (Live)": {
+        "url": "https://www.youtube.com/watch?v=ec6xgmuW1dw",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.5,
+    },
+    "Caltrans HLS — Hwy 51 Freight Corridor (Sacramento)": {
         "url": "https://wzmedia.dot.ca.gov/D3/51_Exposition_Blvd_OC_SAC51_SB.stream/playlist.m3u8",
         "zone": "data/zone_highway.json",
         "threshold": 8.0,
-    },
-    "SANRAL snapshot — N2 CCTV 041A (KwaZulu-Natal)": {
-        "url": "https://www.i-traffic.co.za/map/Cctv/115--3",
-        "zone": "data/zone_highway.json",
-        "threshold": 2.5,
     },
     "Local webcam — device index 0": {
         "url": "0",
@@ -236,8 +246,14 @@ def friendly_run_title(run: dict) -> str:
     dur_str = f" · {int(round(float(dur)))}s" if dur else ""
 
     if mode == "live":
-        if "youtube.com" in src or "youtu.be" in src:
+        if "DnUFAShZKus" in src:
+            name = "Live Freight Border (Peace Bridge)"
+        elif "FHJH2yMe6Hw" in src:
             name = "Live Rail Yard (Amsterdam)"
+        elif "M09NaBVPjAI" in src:
+            name = "Live Container Port (Rotterdam)"
+        elif "ec6xgmuW1dw" in src:
+            name = "Live Container Port (Southampton)"
         elif "dot.ca.gov" in src:
             name = "Live Highway (Caltrans HLS)"
         elif "i-traffic.co.za" in src:
@@ -608,11 +624,23 @@ def main() -> None:
         return
 
     runs_db = load_runs_table(str(DB), mtime)
-    catalog = build_run_catalog(all_events, runs_db, last_run)
+    all_catalog = build_run_catalog(all_events, runs_db, last_run)
+
+    # Sidebar toggle to include short replay / legacy runs (defaults to showcasing live logistics runs)
+    with st.sidebar:
+        st.header("Auditor controls")
+        live_runs = [r for r in all_catalog if str(r.get("mode", "")).lower() == "live"]
+        show_all_runs = st.checkbox(
+            "Include short replay & legacy runs",
+            value=not bool(live_runs),
+            help="Show older short stock clips and legacy runs alongside live logistics captures.",
+        )
+
+    catalog = all_catalog if show_all_runs else (live_runs or all_catalog)
     run_ids = [str(r["run_id"]) for r in catalog]
     by_id = {str(r["run_id"]): r for r in catalog}
 
-    # Allow programmatic switching (e.g. "Switch to Truck Replay" button in Invoice tab)
+    # Allow programmatic switching (e.g. "Switch to Truck Run" button in Invoice tab)
     if "selected_run_id" not in st.session_state or st.session_state["selected_run_id"] not in by_id:
         st.session_state["selected_run_id"] = run_ids[0]
 
@@ -627,7 +655,7 @@ def main() -> None:
                 format_func=lambda rid: friendly_run_title(by_id[rid]),
                 horizontal=True,
                 key="footage_switcher",
-                help="Switch between verified live captures and recorded yard replays. Each run is strictly isolated.",
+                help="Switch between verified live captures and recorded replays. Each run is strictly isolated.",
             )
             st.session_state["selected_run_id"] = selected_id
     else:
@@ -646,7 +674,6 @@ def main() -> None:
 
     # Sidebar: Cost model + Audit exports + Run summary
     with st.sidebar:
-        st.header("Auditor controls")
         st.caption(f"Active run: `{selected_id}`")
         cost_per_1k = st.number_input(
             "VLM cost per 1,000 calls (USD)",
@@ -685,7 +712,7 @@ def main() -> None:
     show_provenance(run)
 
     feed, gate, recon, capture = st.tabs(
-        ["📹 Feed & Visits", "📊 Gate Economics", "🧾 Invoice Reconciliation", "📡 Live Capture"]
+        ["📹 Feed & Visits", "📊 Gate Economics", "🧾 Invoice Reconciliation", "📡 Live Monitor"]
     )
 
     with feed:
@@ -1092,11 +1119,17 @@ def main() -> None:
             )
 
     with capture:
-        st.subheader("Capture from a real camera")
+        st.subheader("Live Stream Monitor & Capture")
         st.write(
-            "Runs `auditor.py` with a hard duration cap and automatic H.264 transcoding. "
-            "There is no synthetic fallback: if the stream cannot be opened or the key is missing, "
-            "the run fails honestly and the error appears below."
+            "Connect directly to a **real live camera** to watch the motion gate and cloud VLM "
+            "run frame-by-frame in real time, or run a full recorded audit capture that saves "
+            "an H.264 annotated video and SQLite audit trail."
+        )
+
+        live_mode = st.radio(
+            "Mode",
+            ["🔴 Real-Time Stream Monitor (watch live)", "📥 Full Recorded Audit Capture (saves H.264 video)"],
+            horizontal=True,
         )
 
         preset = st.selectbox("Source preset", list(SOURCES))
@@ -1109,7 +1142,7 @@ def main() -> None:
         source = custom.strip() or str(spec["url"])
 
         c1, c2, c3 = st.columns(3)
-        duration = c1.slider("Duration (s)", 15, 180, 60, 15)
+        duration = c1.slider("Duration (s)", 15, 180, 45, 15)
         cadence = c2.slider("Cadence (s)", 2, 30, 4, 1)
         threshold = c3.number_input(
             "Gate threshold",
@@ -1139,86 +1172,225 @@ def main() -> None:
             help="Skip dark or washed-out frames before spending a VLM API call.",
         )
 
-        stamp = datetime.now().strftime("%H%M%S")
-        frames_dir = f"out/live_frames_{stamp}"
-        keyframes_dir = f"out/live_keyframes_{stamp}"
-        video_out = f"out/live_{stamp}.mp4"
-        max_calls = max(2, int(duration / cadence) + 2)
+        if live_mode.startswith("🔴"):
+            vlm_budget = st.slider(
+                "Live VLM call budget (0 = free local motion gate only)",
+                0,
+                15,
+                6,
+                1,
+            )
+            if st.button("▶ Start Live Monitor", type="primary"):
+                import cv2
+                import numpy as np
+                import supervision as sv
 
-        command = [
-            sys.executable,
-            "auditor.py",
-            "--source", source,
-            "--mode", "live",
-            "--duration", str(duration),
-            "--gate-fps", "2",
-            "--gate-threshold", str(threshold),
-            "--cadence", str(cadence),
-            "--max-calls", str(max_calls),
-            "--save-frames", frames_dir,
-            "--frames-dir", keyframes_dir,
-            "--annotate", video_out,
-        ]
-        if zone != "none":
-            command += ["--zone", zone]
-        if auto_thresh:
-            command += ["--auto-threshold"]
-        if night_guard:
-            command += ["--night-guard"]
+                import auditor
+                import ingest
 
-        def quote(part: str) -> str:
-            return f'"{part}"' if " " in part else part
+                client = None
+                if vlm_budget > 0 and os.getenv("GEMINI_API_KEY"):
+                    from google import genai
 
-        lines = [quote(command[0]), command[1]]
-        i = 2
-        while i < len(command):
-            if (
-                command[i].startswith("--")
-                and i + 1 < len(command)
-                and not command[i + 1].startswith("--")
-            ):
-                lines.append(f"{command[i]} {quote(command[i + 1])}")
-                i += 2
-            else:
-                lines.append(quote(command[i]))
-                i += 1
-        st.code(" `\n  ".join(lines), language="powershell")
-        st.caption(
-            "Live runs save every frame they sampled and automatically transcode the annotated "
-            "output to browser-playable H.264."
-        )
+                    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+                elif vlm_budget > 0:
+                    st.warning("`GEMINI_API_KEY` not set — running live local motion gate only.")
 
-        if st.button("Run capture", type="primary"):
-            with st.status("Capturing from the live source…", expanded=True) as status:
+                kpi_slot = st.empty()
+                vp_col, log_col = st.columns([3, 2], gap="large")
+                frame_slot = vp_col.empty()
+                log_slot = log_col.empty()
+
                 try:
-                    proc = subprocess.run(
-                        command,
-                        cwd=str(REPO),
-                        capture_output=True,
-                        text=True,
-                        timeout=duration + 300,
-                    )
-                except subprocess.TimeoutExpired:
-                    status.update(label="Capture timed out", state="error")
-                    st.error("The capture exceeded its time budget and was stopped.")
+                    src_obj = ingest.open_source(source)
+                except SystemExit as exc:
+                    st.error(f"Could not open live stream: {exc}")
                 else:
-                    output = (proc.stdout or "")[-6000:]
-                    if proc.stderr:
-                        output += "\n--- stderr ---\n" + proc.stderr[-3000:]
-                    st.code(output or "(no output)", language="text")
-                    if proc.returncode == 0:
-                        status.update(label="Capture finished", state="complete")
-                        st.success(
-                            "Run finished and transcoded to H.264. Reload to view it in Feed."
+                    gate_obj = auditor.MotionGate(threshold=threshold)
+                    sampled_n = gated_n = calls_n = det_n = 0
+                    last_call = -1e9
+                    last_det_box = None
+                    last_det_label = ""
+                    live_logs: list[str] = []
+                    zone_obj = None
+                    zone_ann = None
+                    box_ann = sv.BoxAnnotator(thickness=2, color=auditor.SV_CYAN)
+                    lbl_ann = sv.LabelAnnotator(
+                        color=auditor.SV_CYAN,
+                        text_color=auditor.SV_INK,
+                        text_scale=0.5,
+                        text_thickness=1,
+                        text_padding=6,
+                    )
+
+                    try:
+                        for vts, frame in auditor.iter_frames(src_obj, 1.5, float(duration)):
+                            sampled_n += 1
+                            h, w = frame.shape[:2]
+                            if zone != "none" and zone_obj is None:
+                                zone_obj, zname, _ = auditor._load_zone(REPO / zone, w, h)
+                                zone_ann = sv.PolygonZoneAnnotator(
+                                    zone=zone_obj, color=auditor.SV_AMBER, thickness=2, display_in_zone_count=False
+                                )
+
+                            moved, score = gate_obj.tripped(frame)
+                            if moved:
+                                gated_n += 1
+                                usable = True
+                                if night_guard:
+                                    usable, _, _ = auditor.frame_quality(frame, min_brightness=28.0, min_contrast=14.0)
+                                if (
+                                    usable
+                                    and client is not None
+                                    and calls_n < vlm_budget
+                                    and (vts - last_call) >= cadence
+                                ):
+                                    last_call = vts
+                                    calls_n += 1
+                                    try:
+                                        det = auditor.analyse(client, auditor.DEFAULT_MODEL, frame)
+                                        if det.vehicle_present:
+                                            det_n += 1
+                                            plate = det.plate_text.strip().upper() or "UNREAD"
+                                            last_det_label = f"{det.vehicle_type.upper()} · {plate} ({det.confidence:.0%})"
+                                            if len(det.box_2d) == 4:
+                                                y0, x0, y1, x1 = det.box_2d
+                                                last_det_box = np.array(
+                                                    [[x0 / 1000 * w, y0 / 1000 * h, x1 / 1000 * w, y1 / 1000 * h]],
+                                                    dtype=np.float32,
+                                                )
+                                            live_logs.insert(
+                                                0,
+                                                f"**T+{clock(vts)}** · `{det.vehicle_type}` ({det.confidence:.0%}) — {det.scene}",
+                                            )
+                                        else:
+                                            last_det_box = None
+                                            live_logs.insert(0, f"**T+{clock(vts)}** · No vehicle ({det.scene})")
+                                    except Exception as exc:
+                                        live_logs.insert(0, f"**T+{clock(vts)}** · API error: `{type(exc).__name__}`")
+
+                            vis = frame.copy()
+                            if zone_ann is not None:
+                                vis = zone_ann.annotate(vis)
+                            if last_det_box is not None:
+                                d_sv = sv.Detections(xyxy=last_det_box, class_id=np.array([0]))
+                                vis = box_ann.annotate(vis, d_sv)
+                                vis = lbl_ann.annotate(vis, d_sv, labels=[last_det_label])
+
+                            auditor._panel(
+                                vis,
+                                16,
+                                16,
+                                [
+                                    ("LIVE MONITOR", auditor.CYAN),
+                                    (
+                                        f"T+{clock(vts)}  GATE: {'MOVING' if moved else 'STATIC (FREE)'}  SCORE: {score:.1f}",
+                                        auditor.WHITE if moved else (160, 160, 160),
+                                    ),
+                                    (f"VLM CALLS: {calls_n}/{vlm_budget}  VEHICLES: {det_n}", auditor.AMBER),
+                                ],
+                            )
+                            frame_slot.image(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB), width="stretch")
+
+                            skip_now = (100.0 * (sampled_n - gated_n) / sampled_n) if sampled_n else 0.0
+                            with kpi_slot.container():
+                                k1, k2, k3, k4 = st.columns(4)
+                                k1.metric("Live elapsed", clock(vts))
+                                k2.metric("Filtered free", f"{skip_now:.0f}%")
+                                k3.metric("Motion score", f"{score:.1f}", delta="MOVING" if moved else "STATIC", delta_color="off")
+                                k4.metric("VLM calls / hits", f"{calls_n} / {det_n}")
+
+                            log_slot.markdown(
+                                "#### Live VLM detections\n"
+                                + ("\n\n".join(live_logs[:8]) if live_logs else "_Waiting for motion above threshold…_")
+                            )
+                    finally:
+                        src_obj.close()
+                    st.success(
+                        f"Live monitor finished ({sampled_n} frames sampled, {gated_n} gated, "
+                        f"{calls_n} VLM calls, {det_n} vehicles confirmed)."
+                    )
+        else:
+            stamp = datetime.now().strftime("%H%M%S")
+            frames_dir = f"out/live_frames_{stamp}"
+            keyframes_dir = f"out/live_keyframes_{stamp}"
+            video_out = f"out/live_{stamp}.mp4"
+            max_calls = max(2, int(duration / cadence) + 2)
+
+            command = [
+                sys.executable,
+                "auditor.py",
+                "--source", source,
+                "--mode", "live",
+                "--duration", str(duration),
+                "--gate-fps", "2",
+                "--gate-threshold", str(threshold),
+                "--cadence", str(cadence),
+                "--max-calls", str(max_calls),
+                "--save-frames", frames_dir,
+                "--frames-dir", keyframes_dir,
+                "--annotate", video_out,
+            ]
+            if zone != "none":
+                command += ["--zone", zone]
+            if auto_thresh:
+                command += ["--auto-threshold"]
+            if night_guard:
+                command += ["--night-guard"]
+
+            def quote(part: str) -> str:
+                return f'"{part}"' if " " in part else part
+
+            lines = [quote(command[0]), command[1]]
+            i = 2
+            while i < len(command):
+                if (
+                    command[i].startswith("--")
+                    and i + 1 < len(command)
+                    and not command[i + 1].startswith("--")
+                ):
+                    lines.append(f"{command[i]} {quote(command[i + 1])}")
+                    i += 2
+                else:
+                    lines.append(quote(command[i]))
+                    i += 1
+            st.code(" `\n  ".join(lines), language="powershell")
+            st.caption(
+                "Live runs save every frame they sampled and automatically transcode the annotated "
+                "output to browser-playable H.264."
+            )
+
+            if st.button("Run recorded capture", type="primary"):
+                with st.status("Capturing from the live source…", expanded=True) as status:
+                    try:
+                        proc = subprocess.run(
+                            command,
+                            cwd=str(REPO),
+                            capture_output=True,
+                            text=True,
+                            timeout=duration + 300,
                         )
-                        if st.button("Reload dashboard"):
-                            st.rerun()
+                    except subprocess.TimeoutExpired:
+                        status.update(label="Capture timed out", state="error")
+                        st.error("The capture exceeded its time budget and was stopped.")
                     else:
-                        status.update(label="Capture failed", state="error")
-                        st.error(
-                            f"`auditor.py` exited with code {proc.returncode}. "
-                            "Nothing was substituted for the missing frames."
-                        )
+                        output = (proc.stdout or "")[-6000:]
+                        if proc.stderr:
+                            output += "\n--- stderr ---\n" + proc.stderr[-3000:]
+                        st.code(output or "(no output)", language="text")
+                        if proc.returncode == 0:
+                            status.update(label="Capture finished", state="complete")
+                            st.success(
+                                "Run finished and transcoded to H.264. Reload to view it in Feed."
+                            )
+                            if st.button("Reload dashboard"):
+                                st.rerun()
+                        else:
+                            status.update(label="Capture failed", state="error")
+                            st.error(
+                                f"`auditor.py` exited with code {proc.returncode}. "
+                                "Nothing was substituted for the missing frames."
+                            )
 
 
 if __name__ == "__main__":
