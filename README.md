@@ -228,6 +228,10 @@ Python. Ingest is `vidgear`/`yt-dlp` for streams, `requests` + OpenCV for snapsh
 
 No PyTorch, no ultralytics, no local checkpoint. That is a deliberate constraint, not a gap: the only model in the loop is a cloud one, called as rarely as the gate can get away with.
 
+## Taking this over
+
+`HANDOFF.md` is the operator's map: environment, verified evidence, the traps that cost time, ranked next steps, and the external sources. Read it before changing the gate or the LIVE/REPLAY label.
+
 ## Licence
 
 MIT.
