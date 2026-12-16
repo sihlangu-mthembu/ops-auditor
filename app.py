@@ -1,10 +1,9 @@
 """Streamlit dashboard for the motion-gated vision auditor.
 
-Four views:
-  * Feed                 -- annotated footage, activity timeline, visit log, and annotated keyframes
-  * Gate economics       -- pipeline funnel, motion score vs threshold chart, and VLM cost savings
-  * Invoice reconciliation -- financial variance report, line-item trips, and camera evidence
-  * Live capture         -- start a real camera run from this page with auto-threshold & night guard
+Three focused views:
+  * Feed & Visits  -- annotated footage, activity timeline, visit dwell/idle log, and annotated keyframes
+  * Gate Economics -- pipeline funnel, motion score vs threshold chart, and VLM cost savings
+  * Live Monitor   -- real-time live stream monitor and recorded H.264 audit capture
 
 Reads the same SQLite (`events` + `runs`) and `last_run.json` files auditor.py writes.
 The run record is what lets the dashboard say LIVE CAPTURE or REPLAY instead of guessing:
@@ -699,10 +698,10 @@ def main() -> None:
             <div class="hero-eyebrow">Industrial Computer Vision · Cost-Gated Fleet &amp; Yard Telemetry</div>
             <div class="hero-title">🚚 Ops Auditor</div>
             <p class="hero-sub">
-                Turns ordinary yard, port, rail, and border cameras into an auditable operations log —
+                Turns ordinary port, rail, yard, and border cameras into an auditable operations log —
                 measuring vehicle <strong>dwell vs. idle time</strong>, cutting cloud VLM API spend by
-                <strong>48–72%</strong> with a free local OpenCV motion gate, and reconciling observed
-                visits against contractor invoices without fabricating unreadable plates.
+                <strong>35–72%</strong> with a free local OpenCV motion gate, and recording every
+                gate decision in SQLite with verified live/replay provenance.
             </p>
             <div class="stack-pills">
                 <span class="stack-pill">OpenCV Local Motion Gate</span>
@@ -722,16 +721,16 @@ def main() -> None:
         with g1:
             st.markdown(
                 "**1. Business Value**\n"
-                "- **Slash AI camera bills:** Static yards/docks stop at the free local gate.\n"
+                "- **Slash AI camera bills:** Static yards, berths, and docks stop at the free local gate.\n"
                 "- **Expose idle bottlenecks:** Separates *moving* vs *idle* dwell clocks.\n"
-                "- **Honest billing audits:** Flags invoice variance without guessing blurry plates."
+                "- **Full audit trail:** Every frame (skipped or analysed) is logged to SQLite with provenance."
             )
         with g2:
             st.markdown(
                 "**2. Architecture & Stack**\n"
                 "- `ingest.py`: Live HLS, YouTube, RTSP, snapshot cams, webcams, or files.\n"
                 "- `auditor.py`: OpenCV gate + night guard → Gemini VLM → `supervision` + IoU tracking → SQLite + H.264.\n"
-                "- `episodes.py` & `app.py`: Dwell/idle math, financial reconciliation, live monitor."
+                "- `episodes.py` & `app.py`: Dwell/idle math, gate economics, and real-time live monitor."
             )
         with g3:
             st.markdown(
@@ -851,8 +850,8 @@ def main() -> None:
 
     show_provenance(run)
 
-    feed, gate, recon, capture = st.tabs(
-        ["📹 Feed & Visits", "📊 Gate Economics", "🧾 Invoice Reconciliation", "📡 Live Monitor"]
+    feed, gate, capture = st.tabs(
+        ["📹 Feed & Visits", "📊 Gate Economics", "📡 Live Monitor"]
     )
 
     with feed:
@@ -1048,7 +1047,7 @@ def main() -> None:
                 )
                 bar = (
                     alt.Chart(counts)
-                    .mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, color="#38bdf8")
+                    .mark_bar(cornerRadiusTopLeft=6, cornerRadiusTopRight=6, color="#f59e0b")
                     .encode(
                         x=alt.X("Vehicle type:N", title=""),
                         y=alt.Y("Count:Q", title="Detections"),
@@ -1094,169 +1093,6 @@ def main() -> None:
                 err_df = errors[["video_ts", "error"]].copy()
                 err_df["video_ts"] = err_df["video_ts"].map(clock)
                 st.dataframe(err_df.tail(20), width="stretch", hide_index=True)
-
-    with recon:
-        st.subheader("Contractor invoice reconciliation")
-
-        # Contextual banner when inspecting a non-truck feed (e.g. Amsterdam rail yard)
-        vtypes = set(
-            events.loc[events["vehicle_present"] == 1, "vehicle_type"]
-            .dropna()
-            .astype(str)
-            .str.lower()
-            .tolist()
-        )
-        replay_truck_runs = [
-            r for r in catalog if str(r.get("mode", "")).lower() == "replay" and "yard" in str(r.get("source", "")).lower()
-        ]
-        if vtypes and "truck" not in vtypes:
-            banner_col, btn_col = st.columns([4, 1.4])
-            with banner_col:
-                st.info(
-                    f"This run detected **{', '.join(sorted(vtypes))}** rather than freight trucks. "
-                    "The reconciliation table below demonstrates the billing audit workflow against truck "
-                    "invoices; switch to the **Freight Truck Bay Replay** for a matching yard-truck scenario."
-                )
-            with btn_col:
-                if replay_truck_runs and st.button("Switch to Truck Replay", width="stretch"):
-                    st.session_state["selected_run_id"] = str(replay_truck_runs[0]["run_id"])
-                    st.rerun()
-
-        r_left, r_right = st.columns([2, 2])
-        with r_left:
-            choice = st.selectbox("Select invoice fixture", list(INVOICES), index=0)
-        with r_right:
-            uploaded = st.file_uploader(
-                "Or upload a custom invoice CSV (`plate,trip_id,amount_zar`)",
-                type=["csv"],
-            )
-
-        observed = sighting_table(events)
-        invoice_df = pd.DataFrame()
-        if uploaded is not None:
-            try:
-                invoice_df = pd.read_csv(uploaded)
-                table = reconcile_df(observed, invoice_df)
-                if table.empty:
-                    st.error("Uploaded CSV must contain columns: `plate`, `trip_id`, `amount_zar`.")
-            except Exception as exc:
-                st.error(f"Could not read uploaded CSV: {exc}")
-                table = pd.DataFrame()
-        else:
-            inv_path = INVOICES[choice]
-            if inv_path.exists():
-                invoice_df = pd.read_csv(inv_path)
-                table = reconcile_df(observed, invoice_df)
-            else:
-                table = pd.DataFrame()
-
-        unread = int((observed["plate"] == "UNREAD").sum()) if not observed.empty else 0
-
-        if table.empty:
-            if uploaded is None:
-                st.info(f"No invoice at `{INVOICES[choice]}`.")
-        else:
-            total_billed_zar = float(table["billed_zar"].sum())
-            at_risk_zar = float(table["at_risk_zar"].sum())
-            total_billed_trips = int(table["billed_trips"].sum())
-            total_observed = int(table["observed_visits"].sum())
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Billed trips", f"{total_billed_trips:,}", help=f"Across {len(table)} vehicle(s)")
-            c2.metric("Matched visits", f"{total_observed:,}", delta=f"{unread} UNREAD" if unread else "All plates read", delta_color="off")
-            c3.metric("Total billed", f"R{total_billed_zar:,.0f}")
-            c4.metric(
-                "At-risk / unconfirmed",
-                f"R{at_risk_zar:,.0f}",
-                delta="Needs footage check" if at_risk_zar > 0 else "Fully matched",
-                delta_color="inverse" if at_risk_zar > 0 else "normal",
-            )
-
-            flagged = table[table["variance"] != 0]
-            if flagged.empty:
-                st.success("Every billed trip count matches what the camera observed.")
-            elif unread and (flagged["variance"] < 0).all():
-                st.warning(
-                    f"The invoice claims {total_billed_trips} trip(s) (R{total_billed_zar:,.0f}), "
-                    f"while the camera logged {unread} unidentified (`UNREAD`) visit(s). "
-                    "Shortfalls are marked **unconfirmed** rather than over-billed — verify the footage before disputing."
-                )
-            else:
-                st.warning(
-                    f"{len(flagged)} vehicle(s) disagree with the invoice "
-                    f"(R{at_risk_zar:,.0f} unverified exposure). Investigate before paying."
-                )
-
-            display_recon = table.reset_index().rename(
-                columns={
-                    "plate": "Fleet / Plate",
-                    "billed_trips": "Billed Trips",
-                    "observed_visits": "Observed Visits",
-                    "variance": "Variance",
-                    "billed_zar": "Billed (ZAR)",
-                    "at_risk_zar": "At-Risk (ZAR)",
-                    "verdict": "Audit Verdict",
-                    "action": "Recommended Action",
-                }
-            )
-            display_recon = display_recon[
-                [
-                    "Fleet / Plate",
-                    "Billed Trips",
-                    "Observed Visits",
-                    "Variance",
-                    "Billed (ZAR)",
-                    "At-Risk (ZAR)",
-                    "Audit Verdict",
-                    "Recommended Action",
-                ]
-            ]
-
-            def _verdict_style(val: str) -> str:
-                if val == "matches":
-                    return "color: #22c55e; font-weight: 700;"
-                if val == "unconfirmed":
-                    return "color: #f59e0b; font-weight: 700;"
-                return "color: #ef4444; font-weight: 700;"
-
-            styled = (
-                display_recon.style.map(_verdict_style, subset=["Audit Verdict"])
-                .format({"Billed (ZAR)": "R{:,.0f}", "At-Risk (ZAR)": "R{:,.0f}"})
-            )
-            st.dataframe(styled, width="stretch", hide_index=True)
-
-            exp_left, exp_right = st.columns([3, 1])
-            with exp_right:
-                st.download_button(
-                    "Download audit report CSV",
-                    data=display_recon.to_csv(index=False).encode("utf-8"),
-                    file_name=f"reconciliation_{selected_id}.csv",
-                    mime="text/csv",
-                    width="stretch",
-                )
-
-            with st.expander(f"Inspect line-item invoice ({len(invoice_df)} trips) & camera sightings"):
-                li_left, li_right = st.columns([3, 2])
-                with li_left:
-                    st.markdown("**Invoice line items**")
-                    st.dataframe(invoice_df, width="stretch", hide_index=True)
-                with li_right:
-                    st.markdown("**Camera sightings (deduplicated)**")
-                    if not observed.empty:
-                        obs_view = observed.copy()
-                        obs_view["video_ts"] = obs_view["video_ts"].map(clock)
-                        obs_view = obs_view.rename(
-                            columns={"plate": "Plate", "video_ts": "Seen at", "confidence": "Confidence"}
-                        )
-                        st.dataframe(obs_view, width="stretch", hide_index=True)
-                    else:
-                        st.write("No sightings in this run.")
-
-            st.caption(
-                f"Deduplication cooldown: {int(SIGHTING_COOLDOWN_S)}s per plate. "
-                "Comparing a short clip against a multi-day invoice shows variance by construction — "
-                "treat variance as an audit prompt, never an automated penalty."
-            )
 
     with capture:
         st.subheader("Live Stream Monitor & Capture")

@@ -2,15 +2,15 @@
 
 **Motion-gated vision auditing for logistics yards, freight borders, container ports, and rail terminals.**
 
-Ops Auditor connects to real cameras — live YouTube/HLS/RTSP streams, public snapshot cameras, webcams, or recorded footage — filters out static frames locally for free using OpenCV, sends only genuine movement to a cloud VLM, tracks vehicle **dwell vs. idle time**, and reconciles observed visits against contractor billing invoices without fabricating unreadable plates.
+Ops Auditor connects to real cameras — live YouTube/HLS/RTSP streams, public snapshot cameras, webcams, or recorded footage — filters out static frames locally for free using OpenCV, sends only genuine movement to a cloud VLM, and tracks vehicle **dwell vs. idle time** in a queryable SQLite audit trail.
 
-> **The core idea:** Sending every video frame to a cloud vision model burns budget on empty concrete. The local motion gate is the product — it cuts cloud VLM API spend by **48–72%** while preserving a full SQLite audit trail of every frame (including frames that were skipped).
+> **The core idea:** Sending every video frame to a cloud vision model burns budget on empty concrete. The local motion gate is the product — it cuts cloud VLM API spend by **35–72%** while preserving a full SQLite audit trail of every frame (including frames that were skipped).
 
 ### Business Value
-- **Cut cloud AI camera costs by 48–72%:** Static docks, yards, and lanes stop at the local OpenCV gate at zero API cost, with optional `--auto-threshold` noise-floor calibration and `--night-guard` low-contrast rejection.
-- **Measure true idle vs. moving dwell time:** Separates *vehicle presence* from *motion*, exposing loading-bay bottlenecks and border queue dwell without polling an API on every parked frame.
-- **Honest contractor invoice reconciliation:** Compares observed camera visits against billed trip CSVs (`plate,trip_id,amount_zar`), calculates at-risk ZAR exposure, and marks illegible plates as `UNREAD` (`unconfirmed`) rather than falsely accusing a contractor of over-billing.
-- **Real-time Live Stream Monitor & H.264 playback:** Watch live freight border crossings, rail yards, or container ports stream frame-by-frame in the dashboard, or record full H.264-transcoded audit runs with `LIVE CAPTURE` / `REPLAY` provenance enforcement.
+- **Cut cloud AI camera costs by 35–72%:** Static docks, berths, and lanes stop at the local OpenCV gate at zero API cost, with optional `--auto-threshold` noise-floor calibration and `--night-guard` low-contrast rejection.
+- **Measure true idle vs. moving dwell time:** Separates *vehicle presence* from *motion*, exposing loading-bay, port-berth, and rail-yard bottlenecks without polling an API on every parked frame.
+- **Real-time Live Stream Monitor & H.264 playback:** Watch live container ports, rail yards, ferry terminals, or freight borders stream frame-by-frame in the dashboard, or record full H.264-transcoded audit runs with strict `LIVE CAPTURE` / `REPLAY` provenance enforcement.
+- **Complete SQLite auditability:** Every sampled frame — whether filtered locally or sent to the VLM — is logged with timestamps, motion score, and model output, and exportable to CSV.
 
 ### Tech Stack
 | Layer | Technology | Role |
