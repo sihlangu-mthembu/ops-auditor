@@ -1,17 +1,25 @@
 """Streamlit dashboard for the motion-gated vision auditor.
 
-Three views:
+Four views:
   * Feed                 -- the annotated footage, plus a visit log with dwell/idle
   * Gate economics       -- did the gate earn its keep?
   * Invoice reconciliation -- observed visits versus billed trips
+  * Live capture         -- start a real camera run from this page
 
-Reads the same SQLite file auditor.py writes.
+Reads the same SQLite and last_run.json files auditor.py writes. The run record
+is what lets the dashboard say LIVE or REPLAY instead of guessing: a live source
+is captured once and then replayed from the frames it actually saw, so every
+"live" figure here is a recording with a timestamp on it.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -22,6 +30,34 @@ from episodes import build_episodes
 DB = Path(os.getenv("AUDITOR_DB", "data/auditor.db"))
 VIDEO = Path(os.getenv("AUDITOR_VIDEO", "out/annotated.mp4"))
 SHEET = Path(os.getenv("AUDITOR_SHEET", "out/contact_sheet.png"))
+LAST_RUN = Path(os.getenv("AUDITOR_LAST_RUN", "data/last_run.json"))
+REPO = Path(__file__).resolve().parent
+
+# Real public feeds, kept here so the capture tab runs something that exists
+# rather than a placeholder. The model is told to count trains and trams too,
+# because a rail yard is a logistics yard.
+SOURCES = {
+    "YouTube live — Amsterdam rail yard (daylight)": {
+        "url": "https://www.youtube.com/watch?v=FHJH2yMe6Hw",
+        "zone": "data/zone_yard_live.json",
+        "threshold": 1.5,
+    },
+    "Caltrans HLS — Hwy 51 at Exposition Blvd (Sacramento)": {
+        "url": "https://wzmedia.dot.ca.gov/D3/51_Exposition_Blvd_OC_SAC51_SB.stream/playlist.m3u8",
+        "zone": "data/zone_highway.json",
+        "threshold": 8.0,
+    },
+    "SANRAL snapshot — N2 CCTV 041A (KwaZulu-Natal)": {
+        "url": "https://www.i-traffic.co.za/map/Cctv/115--3",
+        "zone": "data/zone_highway.json",
+        "threshold": 2.5,
+    },
+    "Local webcam — device index 0": {
+        "url": "0",
+        "zone": "data/zone_yard.json",
+        "threshold": 2.5,
+    },
+}
 
 INVOICES = {
     "Demo invoice (one visit, two trips billed)": Path("data/demo_invoice.csv"),
@@ -50,6 +86,79 @@ def load_events(db_path: str, mtime: float) -> pd.DataFrame:
 
 def clock(seconds: float) -> str:
     return f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
+
+
+def load_last_run() -> dict:
+    """The run record auditor.py writes. Missing or corrupt means no claim."""
+    if not LAST_RUN.exists():
+        return {}
+    try:
+        return json.loads(LAST_RUN.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def run_age(run: dict) -> str:
+    ended = run.get("ended")
+    if not ended:
+        return "at an unknown time"
+    try:
+        stamp = datetime.fromisoformat(str(ended))
+    except ValueError:
+        return "at an unknown time"
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    seconds = (datetime.now(timezone.utc) - stamp).total_seconds()
+    if seconds < 90:
+        return "just now"
+    if seconds < 5400:
+        return f"{int(seconds // 60)} min ago"
+    if seconds < 172800:
+        return f"{int(seconds // 3600)} h ago"
+    return f"{int(seconds // 86400)} days ago"
+
+
+def show_provenance(run: dict) -> None:
+    """Say plainly whether what is on screen was live, when, and from where."""
+    mode = str(run.get("mode", "")).lower()
+    if mode == "live":
+        st.markdown("#### 🔴 LIVE CAPTURE")
+        st.markdown(
+            f"Captured **{run_age(run)}** from a real live source: "
+            f"`{run.get('source', 'unknown source')}`"
+        )
+        st.caption(
+            "This is a recording of the live stream, not a live view. A live "
+            "source cannot be re-read, so the frames below are the frames the "
+            "auditor actually received. Fetching the stream again now would be "
+            "a different scene."
+        )
+    elif mode == "replay":
+        st.markdown("#### 🎞️ REPLAY")
+        st.markdown(
+            f"Analysed **{run_age(run)}** from recorded footage: "
+            f"`{run.get('source', 'unknown file')}`"
+        )
+        st.caption(
+            "Replay mode reads a file, so the video can be re-rendered without "
+            "another API call. Nothing here was ever a live feed."
+        )
+    else:
+        st.markdown("#### ⚪ NO RUN RECORD")
+        st.caption(
+            "`data/last_run.json` is missing, so this dashboard will not claim "
+            "the feed was live. Run the auditor, or use Live capture."
+        )
+
+    if mode:
+        st.caption(
+            f"Run `{run.get('run_id', '—')}` · "
+            f"Sampled {run.get('sampled', 0)} frames · "
+            f"gate passed {run.get('gated', 0)} · "
+            f"VLM calls {run.get('calls', 0)} · "
+            f"threshold {run.get('gate_threshold', '—')} · "
+            f"cadence {run.get('cadence', '—')}s"
+        )
 
 
 def sighting_table(events: pd.DataFrame, cooldown_s: float = SIGHTING_COOLDOWN_S) -> pd.DataFrame:
@@ -120,6 +229,8 @@ def main() -> None:
         "which frames are worth paying a model to look at."
     )
 
+    run = load_last_run()
+
     if not DB.exists():
         st.warning(
             f"No database at `{DB}`. Run the auditor first:\n\n"
@@ -133,13 +244,38 @@ def main() -> None:
         st.info("The database is empty. Run the auditor to populate it.")
         return
 
-    feed, live, recon = st.tabs(["Feed", "Gate economics", "Invoice reconciliation"])
+    # One run at a time. Mixing runs with overlapping video clocks is how a
+    # replay truck ends up in the visit log of a live rail yard.
+    run_id = str(run.get("run_id") or "")
+    if run_id and "run_id" in events.columns:
+        scoped = events[events["run_id"] == run_id]
+        if not scoped.empty:
+            events = scoped
+
+    show_provenance(run)
+    st.divider()
+
+    feed, gate, recon, capture = st.tabs(
+        ["Feed", "Gate economics", "Invoice reconciliation", "Live capture"]
+    )
 
     with feed:
+        video_path = Path(str(run.get("annotated") or VIDEO))
+        # Chrome cannot decode the mp4v file OpenCV writes; demo/webify.py puts an
+        # H.264 copy beside it and that is the one a browser can play.
+        web_copy = video_path.with_name(f"{video_path.stem}_web.mp4")
+        if web_copy.exists():
+            video_path = web_copy
         left, right = st.columns([2, 3])
         with left:
-            if VIDEO.exists():
-                st.video(str(VIDEO))
+            if video_path.exists():
+                st.video(str(video_path))
+                if not web_copy.exists():
+                    st.caption(
+                        "OpenCV writes `mp4v`, which most browsers refuse. Run "
+                        f"`python demo/webify.py {run.get('annotated') or VIDEO}` "
+                        "to make an H.264 copy this page will prefer."
+                    )
                 st.caption(
                     "Boxes are refreshed only when the gate fires. Between detections "
                     "the last box is held while the visit stays open, so a parked truck "
@@ -183,12 +319,24 @@ def main() -> None:
             else:
                 st.write("No visits recorded yet.")
 
-        if SHEET.exists():
+        frames = Path(str(run.get("keyframes") or ""))
+        stills = sorted(frames.glob("frame_*.png"))[:3] if frames.is_dir() else []
+        if stills:
+            st.divider()
+            st.subheader("Key frames from this run")
+            cols = st.columns(len(stills))
+            for col, path in zip(cols, stills):
+                col.image(str(path), width="stretch")
+            st.caption(
+                "Annotated stills rendered from the frames this run actually captured. "
+                "No still is reused from another run or another camera."
+            )
+        elif SHEET.exists():
             st.divider()
             st.subheader("Key frames")
             st.image(str(SHEET), width="stretch")
 
-    with live:
+    with gate:
         sampled = len(events)
         gated = int(events["gated"].sum())
         calls = int(events["vlm_called"].sum())
@@ -243,6 +391,14 @@ def main() -> None:
     with recon:
         st.subheader("Billed trips vs. observed visits")
 
+        if str(run.get("mode", "")).lower() == "live":
+            st.caption(
+                "The bundled invoice is truck billing data. If the current run is a "
+                "highway or rail feed, any variance below is expected and meaningless: "
+                "this tab demonstrates the reconciliation path, it does not claim a "
+                "finding about the live scene."
+            )
+
         choice = st.selectbox("Invoice", list(INVOICES), index=0)
         observed = sighting_table(events)
         table = reconcile(observed, INVOICES[choice])
@@ -289,6 +445,114 @@ def main() -> None:
                 "question to investigate, not a verdict. Comparing a nine-second clip against a "
                 "billing period will show variance by construction."
             )
+
+    with capture:
+        st.subheader("Capture from a real camera")
+        st.write(
+            "This runs the same `auditor.py` you would run in a terminal, with a hard "
+            "duration cap. There is no synthetic fallback: if the stream cannot be "
+            "opened, or the key is missing, the run fails and the error appears here."
+        )
+
+        preset = st.selectbox("Source", list(SOURCES))
+        spec = SOURCES[preset]
+        custom = st.text_input(
+            "Or paste a stream, snapshot URL or camera index",
+            value="",
+            placeholder="https://...",
+        )
+        source = custom.strip() or str(spec["url"])
+
+        c1, c2, c3 = st.columns(3)
+        duration = c1.slider("Duration (s)", 15, 120, 30, 5)
+        cadence = c2.slider("Cadence (s)", 2, 30, 4, 1)
+        threshold = c3.number_input(
+            "Gate threshold", min_value=0.5, max_value=30.0,
+            value=float(spec["threshold"]), step=0.5,
+        )
+
+        zones = ["none"] + [
+            p.relative_to(REPO).as_posix()
+            for p in sorted((REPO / "data").glob("zone*.json"))
+        ]
+        default_zone = str(spec["zone"])
+        zone = st.selectbox(
+            "Zone", zones, index=zones.index(default_zone) if default_zone in zones else 0
+        )
+
+        stamp = datetime.now().strftime("%H%M%S")
+        frames_dir = f"out/live_frames_{stamp}"
+        keyframes_dir = f"out/live_keyframes_{stamp}"
+        video_out = f"out/live_{stamp}.mp4"
+        max_calls = max(2, int(duration / cadence) + 2)
+
+        command = [
+            sys.executable,
+            "auditor.py",
+            "--source", source,
+            "--mode", "live",
+            "--duration", str(duration),
+            "--gate-fps", "2",
+            "--gate-threshold", str(threshold),
+            "--cadence", str(cadence),
+            "--max-calls", str(max_calls),
+            "--save-frames", frames_dir,
+            "--frames-dir", keyframes_dir,
+            "--annotate", video_out,
+        ]
+        if zone != "none":
+            command += ["--zone", zone]
+
+        def quote(part: str) -> str:
+            return f'"{part}"' if " " in part else part
+
+        lines = [quote(command[0]), command[1]]
+        i = 2
+        while i < len(command):
+            if command[i].startswith("--") and i + 1 < len(command):
+                lines.append(f"{command[i]} {quote(command[i + 1])}")
+                i += 2
+            else:
+                lines.append(quote(command[i]))
+                i += 1
+        st.code(" `\n  ".join(lines), language="powershell")
+        st.caption(
+            "Live runs save every frame they sampled, because a live source cannot be "
+            "read twice. The annotated video is rendered from those saved frames, so it "
+            "shows what the stream actually delivered — including the gaps."
+        )
+
+        if st.button("Run capture", type="primary"):
+            with st.status("Capturing from the live source…", expanded=True) as status:
+                try:
+                    proc = subprocess.run(
+                        command,
+                        cwd=str(REPO),
+                        capture_output=True,
+                        text=True,
+                        timeout=duration + 300,
+                    )
+                except subprocess.TimeoutExpired:
+                    status.update(label="Capture timed out", state="error")
+                    st.error("The capture exceeded its time budget and was stopped.")
+                else:
+                    output = (proc.stdout or "")[-6000:]
+                    if proc.stderr:
+                        output += "\n--- stderr ---\n" + proc.stderr[-3000:]
+                    st.code(output or "(no output)", language="text")
+                    if proc.returncode == 0:
+                        status.update(label="Capture finished", state="complete")
+                        st.success(
+                            "Run finished. The Feed tab will show this capture after a reload."
+                        )
+                        if st.button("Reload dashboard"):
+                            st.rerun()
+                    else:
+                        status.update(label="Capture failed", state="error")
+                        st.error(
+                            f"`auditor.py` exited with code {proc.returncode}. "
+                            "Nothing was substituted for the missing frames."
+                        )
 
 
 main()

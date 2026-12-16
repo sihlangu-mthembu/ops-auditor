@@ -5,6 +5,7 @@
 data/*.db
 data/*.db-journal
 data/*.sqlite
+data/last_run.json
 *.mp4
 *.mkv
 *.avi

@@ -17,8 +17,10 @@ runs comfortably in a couple of hundred megabytes of RAM.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
+import statistics
 import sys
 import time
 from bisect import bisect_left, bisect_right
@@ -28,8 +30,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pandas as pd
+import supervision as sv
 from pydantic import BaseModel, Field
 
+import ingest
 from episodes import build_episodes, episode_at
 
 try:
@@ -43,10 +47,11 @@ DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEFAULT_DB = os.getenv("AUDITOR_DB", "data/auditor.db")
 
 PROMPT = (
-    "You are auditing a logistics yard camera frame. Report only what is "
+    "You are auditing a traffic or logistics camera frame. Report only what is "
     "visible. If the frame is empty, or shows weather, foliage or a lens "
     "obstruction, set vehicle_present to false, vehicle_type to 'none' and "
-    "leave box_2d empty. Read the registration or fleet number only if it is "
+    "leave box_2d empty. Count road vehicles, trains, trams and yard equipment; "
+    "ignore people. Read the registration or fleet number only if it is "
     "legible; otherwise leave plate_text empty and set plate_readable to "
     "false. Never guess a plate from a blurry frame. When a vehicle is "
     "present, return its bounding box as [ymin, xmin, ymax, xmax] normalised "
@@ -58,12 +63,19 @@ AMBER = (0, 190, 255)
 WHITE = (245, 245, 245)
 INK = (16, 18, 22)
 
+# supervision colours are RGB, not OpenCV BGR.
+SV_CYAN = sv.Color(r=0, g=230, b=255)
+SV_AMBER = sv.Color(r=255, g=190, b=0)
+SV_INK = sv.Color(r=16, g=18, b=22)
+
 
 class Detection(BaseModel):
     """The schema the VLM must satisfy. Anything else is rejected."""
 
-    vehicle_present: bool = Field(description="True if a road vehicle is clearly visible")
-    vehicle_type: str = Field(description="truck, van, car, forklift or none")
+    vehicle_present: bool = Field(description="True if a vehicle is clearly visible")
+    vehicle_type: str = Field(
+        description="truck, van, car, bus, train, tram, forklift or none"
+    )
     plate_readable: bool = Field(description="True only if the plate/fleet number is legible")
     plate_text: str = Field(default="", description="Registration or fleet number, empty if unreadable")
     confidence: float = Field(ge=0.0, le=1.0, description="Confidence in this reading")
@@ -132,26 +144,12 @@ class MotionGate:
         return score >= self.threshold, score
 
 
-def iter_frames(cap: cv2.VideoCapture, gate_fps: float):
-    """Yield (video_seconds, frame) at roughly gate_fps, skipping the rest.
-
-    grab() decodes without converting, so the skipped frames are cheap.
-    """
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if not fps or fps != fps or fps <= 0:
-        fps = 25.0
-    step = max(1, int(round(fps / max(gate_fps, 0.01))))
-
-    idx = 0
-    while True:
-        if not cap.grab():
+def iter_frames(source: ingest.Source, gate_fps: float, duration: float = 0.0):
+    """Yield (seconds, frame) at roughly gate_fps, stopping after `duration`."""
+    for video_ts, frame in source.frames(gate_fps):
+        if duration and video_ts > duration:
             break
-        if idx % step == 0:
-            ok, frame = cap.retrieve()
-            if not ok:
-                break
-            yield idx / fps, frame
-        idx += 1
+        yield video_ts, frame
 
 
 def analyse(client, model: str, frame: np.ndarray) -> Detection:
@@ -210,30 +208,35 @@ def _panel(img, x: int, y: int, lines: list[tuple[str, tuple[int, int, int]]], p
         cy += h + gap
 
 
-def _brackets(img, x0: int, y0: int, x1: int, y1: int, colour) -> None:
-    arm = max(10, int(min(x1 - x0, y1 - y0) * 0.25))
-    t = 3
-    for (px, py, dx, dy) in (
-        (x0, y0, 1, 1),
-        (x1, y0, -1, 1),
-        (x0, y1, 1, -1),
-        (x1, y1, -1, -1),
-    ):
-        cv2.line(img, (px, py), (px + dx * arm, py), colour, t, cv2.LINE_AA)
-        cv2.line(img, (px, py), (px, py + dy * arm), colour, t, cv2.LINE_AA)
-
-
-def _chip(img, x: int, y: int, text: str, colour, width: int = 0) -> None:
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    scale, thick = 0.52, 1
-    (tw, th), base = cv2.getTextSize(text, font, scale, thick)
-    if width:
-        x = max(0, min(x, width - tw - 18))
-    top = max(0, y - th - 12)
-    cv2.rectangle(img, (x, top), (x + tw + 16, top + th + 12), colour, -1)
-    cv2.putText(
-        img, text, (x + 8, top + th + 3), font, scale, INK, thick, cv2.LINE_AA
+def _load_zone(path: Path, width: int, height: int):
+    """Load a normalised polygon and build a supervision PolygonZone."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    raw = data["polygon"] if isinstance(data, dict) else data
+    name = str(data.get("name", "ZONE")) if isinstance(data, dict) else "ZONE"
+    points = np.array(
+        [[int(round(float(x) * width)), int(round(float(y) * height))] for x, y in raw],
+        dtype=np.int32,
     )
+    if len(points) < 3:
+        raise SystemExit(f"zone needs at least three points: {path}")
+    return sv.PolygonZone(
+        polygon=points, triggering_anchors=(sv.Position.BOTTOM_CENTER,)
+    ), name
+
+
+def _render_frames(source: str, frames_from: Path | None, gate_fps: float):
+    """Yield the frames to annotate: captured stills first, else the source."""
+    if frames_from:
+        for path in sorted(Path(frames_from).glob("*.jpg"), key=lambda p: float(p.stem)):
+            frame = cv2.imread(str(path))
+            if frame is not None:
+                yield float(path.stem), frame
+        return
+    src = ingest.open_source(source)
+    try:
+        yield from iter_frames(src, gate_fps)
+    finally:
+        src.close()
 
 
 def render_annotation(
@@ -245,8 +248,15 @@ def render_annotation(
     box_hold: float,
     frames_dir: Path | None = None,
     gap_s: float = 60.0,
+    frames_from: Path | None = None,
+    zone_path: Path | None = None,
 ) -> Path:
-    """Re-walk the footage and draw what the auditor concluded."""
+    """Draw what the auditor concluded, using supervision for the overlays.
+
+    For a live run the original source has moved on, so the frames the auditor
+    actually captured are replayed from `frames_from`. The overlay is still
+    derived from SQLite; only the pixels come from disk.
+    """
     ev = pd.read_sql_query(
         "SELECT * FROM events WHERE run_id = ? ORDER BY video_ts", conn, params=(run_id,)
     )
@@ -257,15 +267,31 @@ def render_annotation(
     dets = dets[dets["box_y0"].notna()].sort_values("video_ts")
     det_list = dets.to_dict("records")
 
-    cap = cv2.VideoCapture(source)
-    if not cap.isOpened():
-        raise SystemExit(f"Could not reopen source for annotation: {source}")
+    if frames_from is None and not Path(source).exists():
+        raise SystemExit(
+            "a live source cannot be re-read for annotation; capture it with "
+            "--save-frames and re-render with --frames-from"
+        )
 
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
+    frames = _render_frames(source, frames_from, gate_fps)
+    first = next(frames, None)
+    if first is None:
+        raise SystemExit("no frames to annotate")
+    first_ts, first_frame = first
+    height, width = first_frame.shape[:2]
+
+    # Play captured stills back at their true cadence, not at the gate's rate.
+    frame_fps = gate_fps
+    if frames_from:
+        stamps = sorted(float(p.stem) for p in Path(frames_from).glob("*.jpg"))
+        deltas = [b - a for a, b in zip(stamps, stamps[1:]) if b > a]
+        if deltas:
+            frame_fps = 1.0 / statistics.median(deltas)
+    frame_fps = min(max(frame_fps, 0.2), 30.0)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     writer = cv2.VideoWriter(
-        str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), gate_fps, (width, height)
+        str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), frame_fps, (width, height)
     )
     if not writer.isOpened():
         raise SystemExit("could not open the annotation video writer (is mp4v available?)")
@@ -273,75 +299,127 @@ def render_annotation(
     if frames_dir:
         frames_dir.mkdir(parents=True, exist_ok=True)
 
+    zone = None
+    zone_name = "ZONE"
+    zone_annotator = None
+    if zone_path:
+        zone, zone_name = _load_zone(zone_path, width, height)
+        zone_annotator = sv.PolygonZoneAnnotator(
+            zone=zone,
+            color=SV_AMBER,
+            thickness=2,
+            text_scale=0.45,
+            text_thickness=1,
+            display_in_zone_count=True,
+        )
+
+    box_annotator = sv.BoxAnnotator(thickness=2, color=SV_CYAN)
+    label_style = dict(
+        color=SV_CYAN,
+        text_color=SV_INK,
+        text_scale=0.5,
+        text_thickness=1,
+        text_padding=6,
+        smart_position=True,
+    )
+    label_top = sv.LabelAnnotator(text_position=sv.Position.TOP_LEFT, **label_style)
+    # A box that starts behind the HUD gets its label underneath instead, so the
+    # dwell clock is never covered by the plate chip.
+    label_bottom = sv.LabelAnnotator(text_position=sv.Position.BOTTOM_LEFT, **label_style)
+
     total = int(ev["vlm_called"].sum())
     saved = 0
     last_det: dict | None = None
 
-    try:
-        for video_ts, frame in iter_frames(cap, gate_fps):
-            ep = episode_at(episodes, video_ts)
+    def process(video_ts: float, frame: np.ndarray) -> np.ndarray:
+        nonlocal last_det, saved
 
-            # newest detection at or before this frame
-            while det_list and det_list[0]["video_ts"] <= video_ts:
-                last_det = det_list.pop(0)
+        ep = episode_at(episodes, video_ts)
 
-            moving_now = any(abs(t - video_ts) < 1e-6 for t in gated_ts)
+        # newest detection at or before this frame
+        while det_list and det_list[0]["video_ts"] <= video_ts:
+            last_det = det_list.pop(0)
 
-            shown = None
-            if last_det is not None:
-                age = video_ts - last_det["video_ts"]
-                # Hold the last box while the shot is static and a visit is open.
-                # Once the gate reports movement the box is stale within a second,
-                # so it is only shown briefly rather than dragged across the frame.
-                if age <= box_hold or (ep is not None and not moving_now):
-                    shown = last_det
+        moving_now = any(abs(t - video_ts) < 1e-6 for t in gated_ts)
 
-            # HUD first, so the detection overlay always sits on top of it.
-            lines = [
-                ("OPS AUDITOR", CYAN),
+        shown = None
+        if last_det is not None:
+            age = video_ts - last_det["video_ts"]
+            # Hold the last box while the shot is static and a visit is open.
+            # Once the gate reports movement the box is stale within a second,
+            # so it is only shown briefly rather than dragged across the frame.
+            if age <= box_hold or (ep is not None and not moving_now):
+                shown = last_det
+
+        det = None
+        in_zone = None
+        label_below = False
+        if shown is not None:
+            b = (shown["box_y0"], shown["box_x0"], shown["box_y1"], shown["box_x1"])
+            x0 = max(0, min(width - 1, int(b[1] / 1000 * width)))
+            y0 = max(0, min(height - 1, int(b[0] / 1000 * height)))
+            x1 = max(0, min(width - 1, int(b[3] / 1000 * width)))
+            y1 = max(0, min(height - 1, int(b[2] / 1000 * height)))
+            if x1 > x0 and y1 > y0:
+                conf = shown["confidence"]
+                conf = float(conf) if isinstance(conf, (int, float)) else 1.0
+                det = sv.Detections(
+                    xyxy=np.array([[x0, y0, x1, y1]], dtype=np.float32),
+                    confidence=np.array([conf], dtype=np.float32),
+                    class_id=np.array([0], dtype=int),
+                )
+                if zone is not None:
+                    in_zone = bool(zone.trigger(det)[0])
+                label_below = y0 < 180
+
+        if zone_annotator is not None:
+            frame = zone_annotator.annotate(frame, label=zone_name)
+
+        # HUD first, so the detection overlay always sits on top of it.
+        lines = [
+            ("OPS AUDITOR", CYAN),
+            (
+                f"T+{_clock(video_ts)}   GATE: {'MOVING' if moving_now else 'STATIC'}",
+                WHITE if moving_now else (150, 150, 150),
+            ),
+            (f"VLM CALLS: {total}", (200, 200, 200)),
+        ]
+        if zone is not None and det is not None:
+            lines.append(
+                (f"ZONE: {'IN' if in_zone else 'OUT'}", AMBER if in_zone else (150, 150, 150))
+            )
+        if ep:
+            elapsed = video_ts - ep["start_ts"]
+            ticks = bisect_right(gated_ts, video_ts) - bisect_left(gated_ts, ep["start_ts"])
+            moving = max(0.0, min(ticks * (1.0 / gate_fps), elapsed))
+            idle = max(0.0, elapsed - moving)
+            lines += [
+                (f"VISIT  {ep['plate']}", CYAN),
                 (
-                    f"T+{_clock(video_ts)}   GATE: {'MOVING' if moving_now else 'STATIC'}",
-                    WHITE if moving_now else (150, 150, 150),
+                    f"DWELL {_clock(elapsed)}  IDLE {_clock(idle)}  MOVING {_clock(moving)}",
+                    AMBER if idle > moving else WHITE,
                 ),
-                (f"VLM CALLS: {total}", (200, 200, 200)),
             ]
-            if ep:
-                elapsed = video_ts - ep["start_ts"]
-                ticks = bisect_right(gated_ts, video_ts) - bisect_left(gated_ts, ep["start_ts"])
-                moving = max(0.0, min(ticks * (1.0 / gate_fps), elapsed))
-                idle = max(0.0, elapsed - moving)
-                lines += [
-                    (f"VISIT  {ep['plate']}", CYAN),
-                    (
-                        f"DWELL {_clock(elapsed)}  IDLE {_clock(idle)}  MOVING {_clock(moving)}",
-                        AMBER if idle > moving else WHITE,
-                    ),
-                ]
-            _panel(frame, 16, 16, lines)
+        _panel(frame, 16, 16, lines)
 
-            if shown is not None:
-                b = (shown["box_y0"], shown["box_x0"], shown["box_y1"], shown["box_x1"])
-                x0 = max(0, min(width - 1, int(b[1] / 1000 * width)))
-                y0 = max(0, min(height - 1, int(b[0] / 1000 * height)))
-                x1 = max(0, min(width - 1, int(b[3] / 1000 * width)))
-                y1 = max(0, min(height - 1, int(b[2] / 1000 * height)))
-                if x1 > x0 and y1 > y0:
-                    _brackets(frame, x0, y0, x1, y1, CYAN)
-                    plate = str(shown["plate_text"] or "").strip().upper() or "UNREAD PLATE"
-                    conf = shown["confidence"]
-                    label = f"{plate}  {conf:.0%}" if isinstance(conf, float) else plate
-                    # When the box reaches into the HUD corner, label its lower
-                    # edge instead of its top so the two never stack.
-                    chip_y = y0 if y0 > 150 else y1
-                    _chip(frame, x0, chip_y, label, CYAN, width=width)
+        if det is not None:
+            plate = str(shown["plate_text"] or "").strip().upper() or "UNREAD PLATE"
+            label = f"{plate}  {det.confidence[0]:.0%}"
+            frame = box_annotator.annotate(frame, det)
+            annotator = label_bottom if label_below else label_top
+            frame = annotator.annotate(frame, det, labels=[label])
 
-            writer.write(frame)
+        if frames_dir and moving_now and saved < 40:
+            cv2.imwrite(str(frames_dir / f"frame_{saved:03d}.png"), frame)
+            saved += 1
 
-            if frames_dir and moving_now and saved < 40:
-                cv2.imwrite(str(frames_dir / f"frame_{saved:03d}.png"), frame)
-                saved += 1
+        return frame
+
+    try:
+        writer.write(process(first_ts, first_frame))
+        for video_ts, frame in frames:
+            writer.write(process(video_ts, frame))
     finally:
-        cap.release()
         writer.release()
 
     print(f"annotated video: {out_path}  ({saved} frames exported)")
@@ -367,9 +445,22 @@ def run(args: argparse.Namespace) -> int:
 
         client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
-    cap = cv2.VideoCapture(args.source)
-    if not cap.isOpened():
-        sys.exit(f"Could not open source: {args.source}")
+    source = ingest.open_source(args.source, interval=args.snapshot_interval)
+    if args.mode != "auto" and args.mode != source.mode:
+        source.close()
+        sys.exit(
+            f"--mode {args.mode} was requested, but {args.source!r} resolves to a "
+            f"{source.mode} source. Refusing to mislabel it."
+        )
+
+    if args.save_frames:
+        args.save_frames.mkdir(parents=True, exist_ok=True)
+    if source.mode == "live" and args.annotate and not args.save_frames:
+        source.close()
+        sys.exit(
+            "live runs need --save-frames: the stream cannot be re-read, so the "
+            "annotated video is built from the frames the auditor actually saw."
+        )
 
     gate = MotionGate(threshold=args.gate_threshold)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -379,9 +470,21 @@ def run(args: argparse.Namespace) -> int:
     first_sample = True
     started = time.time()
 
+    print(f"source: {source.mode.upper()} -- {source.detail}", flush=True)
+
     try:
-        for video_ts, frame in iter_frames(cap, args.gate_fps):
+        for video_ts, frame in iter_frames(source, args.gate_fps, args.duration):
             sampled += 1
+
+            # Keep the pixels the auditor actually saw. For a live source this
+            # is the only way to render an overlay afterwards.
+            if args.save_frames:
+                cv2.imwrite(
+                    str(args.save_frames / f"{video_ts:012.6f}.jpg"),
+                    frame,
+                    [int(cv2.IMWRITE_JPEG_QUALITY), 85],
+                )
+
             moved, score = gate.tripped(frame)
             wall = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -482,7 +585,7 @@ def run(args: argparse.Namespace) -> int:
             if args.limit and sampled >= args.limit:
                 break
     finally:
-        cap.release()
+        source.close()
         conn.commit()
 
     elapsed = time.time() - started
@@ -494,6 +597,29 @@ def run(args: argparse.Namespace) -> int:
         print(f"gate skipped {100 * (sampled - gated) / sampled:.0f}% of sampled frames")
     print(f"db: {db_path.resolve()}")
 
+    meta = {
+        "run_id": run_id,
+        "mode": source.mode,
+        "source": args.source,
+        "description": source.description,
+        "detail": source.detail,
+        "started": datetime.fromtimestamp(started, timezone.utc).isoformat(timespec="seconds"),
+        "ended": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "sampled": sampled,
+        "gated": gated,
+        "calls": calls,
+        "gate_threshold": args.gate_threshold,
+        "cadence": args.cadence,
+        "duration": args.duration,
+        "annotated": args.annotate or None,
+        "frames": str(args.save_frames) if args.save_frames else None,
+        "keyframes": str(args.frames_dir) if args.frames_dir else None,
+        "zone": str(args.zone) if args.zone else None,
+    }
+    (db_path.parent / "last_run.json").write_text(
+        json.dumps(meta, indent=2), encoding="utf-8"
+    )
+
     if args.annotate:
         render_annotation(
             args.source,
@@ -504,6 +630,8 @@ def run(args: argparse.Namespace) -> int:
             args.box_hold,
             Path(args.frames_dir) if args.frames_dir else None,
             args.gap,
+            frames_from=Path(args.save_frames) if args.save_frames else None,
+            zone_path=Path(args.zone) if args.zone else None,
         )
 
     conn.close()
@@ -512,7 +640,41 @@ def run(args: argparse.Namespace) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description="Motion-gated vision auditor")
-    p.add_argument("--source", required=True, help="video file, RTSP URL or device index")
+    p.add_argument(
+        "--source",
+        required=True,
+        help="video file, camera index, rtsp/http(s) stream, YouTube live URL, or JPEG snapshot URL",
+    )
+    p.add_argument(
+        "--mode",
+        choices=["auto", "live", "replay"],
+        default="auto",
+        help="assert the source kind; refuses to run if it disagrees with what was opened",
+    )
+    p.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help="stop after N seconds of footage (live sources never end on their own)",
+    )
+    p.add_argument(
+        "--snapshot-interval",
+        type=float,
+        default=2.0,
+        help="seconds between polls of a still-image camera",
+    )
+    p.add_argument(
+        "--save-frames",
+        type=Path,
+        default=None,
+        help="write every sampled frame as JPEG, so a live run can be re-rendered",
+    )
+    p.add_argument(
+        "--zone",
+        type=Path,
+        default=None,
+        help='JSON polygon {"name": "...", "polygon": [[x,y],...]} normalised 0-1',
+    )
     p.add_argument("--db", default=DEFAULT_DB, help=f"SQLite path (default {DEFAULT_DB})")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"VLM model (default {DEFAULT_MODEL})")
     p.add_argument("--gate-fps", type=float, default=2.0, help="frames/s examined by the gate")
