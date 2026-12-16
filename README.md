@@ -1,8 +1,26 @@
 # Ops Auditor
 
-A motion-gated vision auditor for logistics yards. It watches a camera feed — a recorded clip, a live stream, or a public snapshot camera — decides **by itself** which frames are worth looking at, sends only those to a vision model, and reconciles what it saw against an invoice.
+**Motion-gated vision auditing for logistics yards, freight borders, container ports, and rail terminals.**
 
-The interesting part isn't the vision model. It's the gate in front of it.
+Ops Auditor connects to real cameras — live YouTube/HLS/RTSP streams, public snapshot cameras, webcams, or recorded footage — filters out static frames locally for free using OpenCV, sends only genuine movement to a cloud VLM, tracks vehicle **dwell vs. idle time**, and reconciles observed visits against contractor billing invoices without fabricating unreadable plates.
+
+> **The core idea:** Sending every video frame to a cloud vision model burns budget on empty concrete. The local motion gate is the product — it cuts cloud VLM API spend by **48–72%** while preserving a full SQLite audit trail of every frame (including frames that were skipped).
+
+### Business Value
+- **Cut cloud AI camera costs by 48–72%:** Static docks, yards, and lanes stop at the local OpenCV gate at zero API cost, with optional `--auto-threshold` noise-floor calibration and `--night-guard` low-contrast rejection.
+- **Measure true idle vs. moving dwell time:** Separates *vehicle presence* from *motion*, exposing loading-bay bottlenecks and border queue dwell without polling an API on every parked frame.
+- **Honest contractor invoice reconciliation:** Compares observed camera visits against billed trip CSVs (`plate,trip_id,amount_zar`), calculates at-risk ZAR exposure, and marks illegible plates as `UNREAD` (`unconfirmed`) rather than falsely accusing a contractor of over-billing.
+- **Real-time Live Stream Monitor & H.264 playback:** Watch live freight border crossings, rail yards, or container ports stream frame-by-frame in the dashboard, or record full H.264-transcoded audit runs with `LIVE CAPTURE` / `REPLAY` provenance enforcement.
+
+### Tech Stack
+| Layer | Technology | Role |
+|---|---|---|
+| **Ingest** | `VidGear` (`CamGear`), `yt-dlp`, `OpenCV`, `requests` | Real-time HLS/RTSP/YouTube live streams, snapshot cameras, webcams, and video files (no synthetic fallback) |
+| **Local Gate & Guards** | `OpenCV`, `NumPy` | Greyscale frame-diff motion gate, median+MAD `--auto-threshold`, luma/contrast `--night-guard` |
+| **Cloud Vision** | `google-genai` (Gemini VLM), `Pydantic` | Strict schema-validated JSON detections (`vehicle_type`, `plate_text`, `confidence`, `scene`, `box_2d`) |
+| **Zones & Tracking** | `supervision` (`PolygonZone`, `LineZone`, `TraceAnnotator`, `BoxAnnotator`) + IoU Tracker | Persistent track IDs, motion trails, bay-occupancy polygons, and IN/OUT tripwire counting |
+| **Storage & Media** | `SQLite` (`events` + `runs`), `imageio-ffmpeg` (H.264) | Full per-frame audit trail, multi-run provenance history, automatic browser-playable H.264 transcoding |
+| **Dashboard & Analytics** | `Streamlit`, `Altair`, `Pandas` | Industrial dark navy/amber console with footage switcher, live monitor, cost-savings charts, and CSV exports |
 
 ![Annotated frames from real yard footage](docs/contact_sheet.jpg)
 

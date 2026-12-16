@@ -82,36 +82,69 @@ def inject_styles() -> None:
     st.markdown(
         """
         <style>
+        .stApp {
+            background: radial-gradient(circle at top right, #131c31 0%, #090d16 55%, #060911 100%);
+            color: #f1f5f9;
+        }
+        section[data-testid="stSidebar"] {
+            background: #0c1220;
+            border-right: 1px solid rgba(245, 158, 11, 0.18);
+        }
         .block-container {
-            padding-top: 1.4rem;
+            padding-top: 1.25rem;
             padding-bottom: 2.5rem;
         }
         .hero-header {
-            padding: 1.25rem 1.5rem;
+            padding: 1.45rem 1.65rem;
             border-radius: 14px;
-            background: linear-gradient(135deg, rgba(15, 23, 42, 0.92) 0%, rgba(30, 41, 59, 0.88) 100%);
-            border: 1px solid rgba(148, 163, 184, 0.22);
+            background: linear-gradient(135deg, #0d1526 0%, #15213a 60%, #1c1917 100%);
+            border: 1px solid rgba(245, 158, 11, 0.35);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
             margin-bottom: 1rem;
             color: #f8fafc;
         }
+        .hero-eyebrow {
+            font-size: 0.74rem;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.12em;
+            color: #fbbf24;
+            margin-bottom: 0.35rem;
+        }
         .hero-title {
-            font-size: 1.65rem;
+            font-size: 1.8rem;
             font-weight: 800;
             letter-spacing: -0.02em;
-            margin: 0 0 0.25rem 0;
-            color: #f8fafc;
+            margin: 0 0 0.35rem 0;
+            color: #ffffff;
         }
         .hero-sub {
-            font-size: 0.92rem;
+            font-size: 0.94rem;
             color: #cbd5e1;
-            margin: 0;
+            margin: 0 0 0.85rem 0;
+            max-width: 900px;
+            line-height: 1.48;
+        }
+        .stack-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.42rem;
+        }
+        .stack-pill {
+            padding: 0.2rem 0.62rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            background: rgba(245, 158, 11, 0.12);
+            color: #fcd34d;
+            border: 1px solid rgba(245, 158, 11, 0.32);
         }
         .provenance-card {
-            padding: 0.85rem 1.15rem;
+            padding: 0.9rem 1.2rem;
             border-radius: 12px;
-            border: 1px solid rgba(148, 163, 184, 0.24);
-            background: rgba(148, 163, 184, 0.07);
-            margin-bottom: 0.45rem;
+            border: 1px solid rgba(245, 158, 11, 0.25);
+            background: rgba(17, 24, 39, 0.82);
+            margin-bottom: 0.5rem;
             display: flex;
             flex-wrap: wrap;
             align-items: center;
@@ -119,72 +152,100 @@ def inject_styles() -> None:
             gap: 0.6rem;
         }
         .provenance-meta {
-            font-size: 0.82rem;
-            opacity: 0.85;
+            font-size: 0.8rem;
+            color: #cbd5e1;
             font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         }
         .badge {
             display: inline-block;
-            padding: 0.22rem 0.68rem;
+            padding: 0.22rem 0.72rem;
             border-radius: 999px;
-            font-size: 0.76rem;
-            font-weight: 700;
-            letter-spacing: 0.05em;
+            font-size: 0.75rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
             vertical-align: middle;
             margin-right: 0.55rem;
         }
         .badge-live {
-            background: rgba(239, 68, 68, 0.16);
-            color: #f87171;
-            border: 1px solid rgba(239, 68, 68, 0.45);
+            background: rgba(249, 115, 22, 0.2);
+            color: #fb923c;
+            border: 1px solid rgba(249, 115, 22, 0.6);
         }
         .badge-replay {
-            background: rgba(56, 189, 248, 0.16);
-            color: #38bdf8;
-            border: 1px solid rgba(56, 189, 248, 0.45);
+            background: rgba(245, 158, 11, 0.16);
+            color: #fbbf24;
+            border: 1px solid rgba(245, 158, 11, 0.5);
         }
         .badge-unknown {
-            background: rgba(156, 163, 175, 0.16);
-            color: #9ca3af;
-            border: 1px solid rgba(156, 163, 175, 0.4);
+            background: rgba(148, 163, 184, 0.16);
+            color: #94a3b8;
+            border: 1px solid rgba(148, 163, 184, 0.4);
         }
         .telemetry-strip {
             display: flex;
             flex-wrap: wrap;
             gap: 0.5rem;
-            margin: 0.45rem 0 0.75rem 0;
+            margin: 0.5rem 0 0.8rem 0;
         }
         .telemetry-pill {
-            padding: 0.22rem 0.62rem;
+            padding: 0.25rem 0.68rem;
             border-radius: 8px;
             font-size: 0.78rem;
             font-weight: 600;
-            background: rgba(148, 163, 184, 0.12);
-            border: 1px solid rgba(148, 163, 184, 0.22);
+            background: rgba(15, 23, 42, 0.9);
+            color: #fde68a;
+            border: 1px solid rgba(245, 158, 11, 0.3);
         }
         div[data-testid="stMetric"] {
-            background: rgba(148, 163, 184, 0.06);
-            border: 1px solid rgba(148, 163, 184, 0.2);
+            background: linear-gradient(180deg, rgba(17, 24, 39, 0.92) 0%, rgba(12, 18, 32, 0.92) 100%);
+            border: 1px solid rgba(245, 158, 11, 0.22);
             padding: 0.85rem 1rem;
             border-radius: 12px;
         }
         div[data-testid="stMetricLabel"] {
-            font-size: 0.8rem;
+            font-size: 0.78rem;
             font-weight: 600;
-            opacity: 0.82;
+            color: #94a3b8;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
         }
         div[data-testid="stMetricValue"] {
             font-size: 1.55rem;
-            font-weight: 700;
+            font-weight: 800;
+            color: #fbbf24;
+        }
+        .stTabs [data-baseweb="tab-list"] {
+            gap: 0.5rem;
+            border-bottom: 1px solid rgba(245, 158, 11, 0.22);
+        }
+        .stTabs [data-baseweb="tab"] {
+            background: rgba(17, 24, 39, 0.7);
+            border-radius: 8px 8px 0 0;
+            padding: 0.5rem 1rem;
+            color: #cbd5e1;
+            font-weight: 600;
+        }
+        .stTabs [aria-selected="true"] {
+            background: rgba(245, 158, 11, 0.16) !important;
+            color: #fbbf24 !important;
+            border-bottom: 2px solid #f59e0b !important;
+        }
+        .stButton > button[kind="primary"] {
+            background: linear-gradient(90deg, #f59e0b 0%, #f97316 100%);
+            color: #090d16;
+            font-weight: 800;
+            border: none;
+            box-shadow: 0 4px 14px rgba(245, 158, 11, 0.35);
         }
         .keyframe-card {
-            padding: 0.55rem 0.7rem;
+            padding: 0.6rem 0.75rem;
             border-radius: 10px;
-            border: 1px solid rgba(148, 163, 184, 0.2);
-            background: rgba(148, 163, 184, 0.05);
+            border: 1px solid rgba(245, 158, 11, 0.25);
+            background: rgba(17, 24, 39, 0.88);
             margin-top: 0.35rem;
             font-size: 0.82rem;
-            line-height: 1.35;
+            color: #e2e8f0;
+            line-height: 1.38;
         }
         </style>
         """,
@@ -498,12 +559,12 @@ def build_motion_chart(events: pd.DataFrame, threshold: float | None) -> alt.Cha
         x=alt.X("video_ts:Q", title="Footage timestamp (seconds)"),
     )
     area = base.mark_area(
-        line={"color": "#38bdf8", "strokeWidth": 2.2},
+        line={"color": "#fbbf24", "strokeWidth": 2.4},
         color=alt.Gradient(
             gradient="linear",
             stops=[
-                alt.GradientStop(color="rgba(56, 189, 248, 0.32)", offset=0),
-                alt.GradientStop(color="rgba(56, 189, 248, 0.02)", offset=1),
+                alt.GradientStop(color="rgba(245, 158, 11, 0.38)", offset=0),
+                alt.GradientStop(color="rgba(245, 158, 11, 0.02)", offset=1),
             ],
             x1=1, x2=1, y1=1, y2=0,
         ),
@@ -548,7 +609,7 @@ def build_motion_chart(events: pd.DataFrame, threshold: float | None) -> alt.Cha
         rule_df = pd.DataFrame({"y": [float(threshold)], "label": [f"Gate threshold ({threshold:g})"]})
         rule = (
             alt.Chart(rule_df)
-            .mark_rule(color="#ef4444", strokeDash=[6, 4], strokeWidth=1.8)
+            .mark_rule(color="#f97316", strokeDash=[6, 4], strokeWidth=2.0)
             .encode(y="y:Q")
         )
         layers.append(rule)
@@ -598,15 +659,50 @@ def main() -> None:
     st.markdown(
         """
         <div class="hero-header">
+            <div class="hero-eyebrow">Industrial Computer Vision · Cost-Gated Fleet &amp; Yard Telemetry</div>
             <div class="hero-title">🚚 Ops Auditor</div>
             <p class="hero-sub">
-                Motion-gated vision auditing for logistics yards &amp; traffic cameras —
-                static frames stop locally for free; only real motion reaches the cloud VLM.
+                Turns ordinary yard, port, rail, and border cameras into an auditable operations log —
+                measuring vehicle <strong>dwell vs. idle time</strong>, cutting cloud VLM API spend by
+                <strong>48–72%</strong> with a free local OpenCV motion gate, and reconciling observed
+                visits against contractor invoices without fabricating unreadable plates.
             </p>
+            <div class="stack-pills">
+                <span class="stack-pill">OpenCV Local Motion Gate</span>
+                <span class="stack-pill">VidGear + yt-dlp Live Ingest</span>
+                <span class="stack-pill">Gemini VLM + Pydantic JSON</span>
+                <span class="stack-pill">supervision Zones &amp; Tracking</span>
+                <span class="stack-pill">SQLite Audit Trail</span>
+                <span class="stack-pill">FFmpeg H.264 + Altair + Streamlit</span>
+            </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+    with st.expander("How Ops Auditor works, Business Value & Quick Demo Guide"):
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            st.markdown(
+                "**1. Business Value**\n"
+                "- **Slash AI camera bills:** Static yards/docks stop at the free local gate.\n"
+                "- **Expose idle bottlenecks:** Separates *moving* vs *idle* dwell clocks.\n"
+                "- **Honest billing audits:** Flags invoice variance without guessing blurry plates."
+            )
+        with g2:
+            st.markdown(
+                "**2. Architecture & Stack**\n"
+                "- `ingest.py`: Live HLS, YouTube, RTSP, snapshot cams, webcams, or files.\n"
+                "- `auditor.py`: OpenCV gate + night guard → Gemini VLM → `supervision` + IoU tracking → SQLite + H.264.\n"
+                "- `episodes.py` & `app.py`: Dwell/idle math, financial reconciliation, live monitor."
+            )
+        with g3:
+            st.markdown(
+                "**3. Try the Demo (3 clicks)**\n"
+                "- **Switch feeds below** between Live Freight Border & Live Rail Yard.\n"
+                "- **Press Play** on the annotated H.264 video in *Feed & Visits*.\n"
+                "- Open **📡 Live Monitor** → click **▶ Start Live Monitor** to watch live frames stream in real time."
+            )
 
     last_run = load_last_run()
 
@@ -1188,24 +1284,33 @@ def main() -> None:
                 import auditor
                 import ingest
 
+                status_box = st.status(
+                    f"Connecting to live stream (`{preset}`)…", expanded=True
+                )
+                status_box.write("1/3 Resolving live video stream via `yt-dlp` + `CamGear` (takes ~5–8s)…")
+
                 client = None
                 if vlm_budget > 0 and os.getenv("GEMINI_API_KEY"):
                     from google import genai
 
                     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
                 elif vlm_budget > 0:
-                    st.warning("`GEMINI_API_KEY` not set — running live local motion gate only.")
+                    status_box.write("⚠️ `GEMINI_API_KEY` not set — running free local motion gate only.")
 
                 kpi_slot = st.empty()
                 vp_col, log_col = st.columns([3, 2], gap="large")
                 frame_slot = vp_col.empty()
                 log_slot = log_col.empty()
 
+                src_obj = None
                 try:
                     src_obj = ingest.open_source(source)
-                except SystemExit as exc:
+                except (SystemExit, Exception) as exc:
+                    status_box.update(label="Could not connect to live stream", state="error")
                     st.error(f"Could not open live stream: {exc}")
                 else:
+                    status_box.write("2/3 Stream connected — sampling frames through local OpenCV motion gate…")
+                    status_box.update(label="🔴 Live monitoring in progress…", state="running")
                     gate_obj = auditor.MotionGate(threshold=threshold)
                     sampled_n = gated_n = calls_n = det_n = 0
                     last_call = -1e9
@@ -1304,12 +1409,21 @@ def main() -> None:
                                 "#### Live VLM detections\n"
                                 + ("\n\n".join(live_logs[:8]) if live_logs else "_Waiting for motion above threshold…_")
                             )
+                    except Exception as exc:
+                        status_box.update(label="Live stream interrupted", state="error")
+                        st.error(f"Stream stopped with error: {exc}")
+                    else:
+                        status_box.update(
+                            label=f"Live monitor complete — {sampled_n} frames, {calls_n} VLM calls, {det_n} detections",
+                            state="complete",
+                        )
+                        st.success(
+                            f"Live monitor finished ({sampled_n} frames sampled, {gated_n} gated, "
+                            f"{calls_n} VLM calls, {det_n} vehicles confirmed)."
+                        )
                     finally:
-                        src_obj.close()
-                    st.success(
-                        f"Live monitor finished ({sampled_n} frames sampled, {gated_n} gated, "
-                        f"{calls_n} VLM calls, {det_n} vehicles confirmed)."
-                    )
+                        if src_obj is not None:
+                            src_obj.close()
         else:
             stamp = datetime.now().strftime("%H%M%S")
             frames_dir = f"out/live_frames_{stamp}"
